@@ -207,16 +207,6 @@ ten objects into one prefix would be ten real re-fetches and each reload
 would re-cache what the next invalidation drops."
   (when-let* ((job (car jobs)))
     (mapc #'s3-manager--purge-subtrees jobs)
-    ;; Every source, failures included.  A move that stopped part-way leaves
-    ;; its source in place and loses its mark anyway; the refresh shows what is
-    ;; really there.  Only a move takes a source away, and a batch's sources
-    ;; all come from one listing.
-    (when (s3-manager-job-move job)
-      (s3-manager--forget-marks
-       (s3-manager-job-profile job)
-       (s3-manager-job-source-bucket job)
-       (s3-manager--parent-prefix (s3-manager-job-source-key job))
-       (mapcar #'s3-manager-job-source-key jobs)))
     (s3-manager--refresh-targets
      (s3-manager-job-profile job)
      (mapcan #'s3-manager--copy-targets jobs))))
@@ -239,30 +229,44 @@ metadata directive, and naming it would only pin us to it."
   "Run JOB, refreshing both ends when it stops, either way.
 DONE replaces the refresh for a batch that refreshes once at the end,
 and is called on failure too."
-  (s3-manager--transfer
-   (s3-manager--copy-args job)
-   (s3-manager--job-describe job)
-   (lambda () (if done (funcall done t) (s3-manager--after-copy job)))
-   (lambda ()
-     ;; Also on failure: `aws s3' exits 1 or 2 having done part of the work,
-     ;; so both listings have changed even though the command failed.
-     (if done
-         ;; No part-way message in a batch: other jobs announce themselves at
-         ;; once, so this would print out of order and be overwritten.  The
-         ;; summary counts the failures and names the report.
-         (funcall done nil)
-       (s3-manager--after-copy job)
-       ;; The CLI's own stderr is already reported.  This says what state the
-       ;; two ends are left in, which the stderr does not.
-       (message
-        "S3: %s stopped part-way -- %s; see %s"
-        (s3-manager--job-describe job)
-        (if (s3-manager-job-move job)
-            ;; `aws s3 mv' copies and deletes one object at a time, so a key
-            ;; it did not reach is untouched and re-running finishes the job.
-            "anything not moved is still at the source"
-          "some objects were copied")
-        s3-manager--error-buffer)))))
+  (let ((forget
+         (lambda ()
+           ;; However a move ends: the mark is keyed by name, so a later object
+           ;; at this key would inherit it.
+           (when (s3-manager-job-move job)
+             (s3-manager--forget-marks
+              (s3-manager-job-profile job)
+              (s3-manager-job-source-bucket job)
+              (s3-manager--parent-prefix (s3-manager-job-source-key job))
+              (list (s3-manager-job-source-key job)))))))
+    (s3-manager--transfer
+     (s3-manager--copy-args job)
+     (s3-manager--job-describe job)
+     (lambda ()
+       (funcall forget)
+       (if done (funcall done t) (s3-manager--after-copy job)))
+     (lambda ()
+       (funcall forget)
+       ;; Also on failure: `aws s3' exits 1 or 2 having done part of the work,
+       ;; so both listings have changed even though the command failed.
+       (if done
+           ;; No part-way message in a batch: other jobs announce themselves at
+           ;; once, so this would print out of order and be overwritten.  The
+           ;; summary counts the failures and names the report.
+           (funcall done nil)
+         (s3-manager--after-copy job)
+         ;; The CLI's own stderr is already reported.  This says what state the
+         ;; two ends are left in, which the stderr does not.
+         (message
+          "S3: %s stopped part-way -- %s; see %s"
+          (s3-manager--job-describe job)
+          (if (s3-manager-job-move job)
+              ;; `aws s3 mv' copies and deletes one object at a time, so a key
+              ;; it did not reach is untouched and re-running finishes the job.
+              "anything not moved is still at the source"
+            "some objects were copied")
+          s3-manager--error-buffer)))
+     forget)))
 
 (defun s3-manager--copy-batch (jobs lead)
   "Offer, probe, confirm and then run JOBS.  LEAD names the operation.

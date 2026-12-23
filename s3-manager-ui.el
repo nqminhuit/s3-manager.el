@@ -200,9 +200,42 @@ On `kill-buffer-query-functions': nil keeps the buffer."
                        (if one "is" "are")
                        (s3-manager--operation-labels)
                        (if one "it" "them")))
-          (dolist (proc s3-manager--operations)
-            (s3-manager--interrupt proc nil))
+          (s3-manager--cancel-operations)
           t))))
+
+
+;;;; Cancelling
+
+(defun s3-manager--cancel-operations ()
+  "Interrupt this buffer's operations, and settle up once all have ended.
+Return nil when nothing is running."
+  (when-let* ((running s3-manager--operations))
+    (let* ((buffer (current-buffer))
+           (profile s3-manager--profile)
+           (count (length running))
+           (left count))
+      (dolist (proc running)
+        (s3-manager--interrupt
+         proc (lambda ()
+                (when (zerop (setq left (1- left)))
+                  (s3-manager--cancelled buffer profile count)))))
+      t)))
+
+(defun s3-manager--cancelled (buffer profile count)
+  "Settle up after COUNT operations from BUFFER under PROFILE were cancelled.
+Anything may have been half written, so the whole profile's cache goes."
+  ;; Purged before any reload, or one listing's reload would read another's stale page.
+  (s3-manager--cache-purge-profile profile)
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq s3-manager--batch-progress nil)))
+  ;; Every listing: a cancelled copy or move changed its destination too.
+  (dolist (other (buffer-list))
+    (when (and (provided-mode-derived-p (buffer-local-value 'major-mode other)
+                                        's3-manager-mode)
+               (equal (buffer-local-value 's3-manager--profile other) profile))
+      (with-current-buffer other (s3-manager--reload))))
+  (message "S3: cancelled %s" (s3-manager--count count "operation")))
 
 
 ;;;; Guards

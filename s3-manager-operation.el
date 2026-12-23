@@ -354,16 +354,6 @@ bounded and a prompt per object is not."
 
 ;;;; Cancelling
 
-(defun s3-manager--cancelled (buffer profile count)
-  "Settle up after COUNT operations from BUFFER under PROFILE were cancelled.
-Anything may have been half written, so the whole profile's cache goes."
-  (s3-manager--cache-purge-profile profile)
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (setq s3-manager--batch-progress nil)
-      (s3-manager--reload)))
-  (message "S3: cancelled %s" (s3-manager--count count "operation")))
-
 (defun s3-manager-cancel ()
   "Cancel every operation running from this buffer.
 What has already been transferred or deleted is not undone."
@@ -375,19 +365,9 @@ What has already been transferred or deleted is not undone."
                           (s3-manager--count (length s3-manager--operations)
                                              "running operation")
                           (s3-manager--operation-labels)))
-    ;; Read again: some may have ended, and others started, during the question.
-    (let* ((buffer (current-buffer))
-           (profile s3-manager--profile)
-           (running s3-manager--operations)
-           (count (length running))
-           (left count))
-      (if (null running)
-          (message "S3: nothing left to cancel")
-        (dolist (proc running)
-          (s3-manager--interrupt
-           proc (lambda ()
-                  (when (zerop (setq left (1- left)))
-                    (s3-manager--cancelled buffer profile count)))))))))
+    ;; Some may have ended, and others started, during the question.
+    (unless (s3-manager--cancel-operations)
+      (message "S3: nothing left to cancel"))))
 
 ;;;; Dry runs
 

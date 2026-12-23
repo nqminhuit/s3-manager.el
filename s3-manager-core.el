@@ -343,6 +343,9 @@ no entry for it can be synthesized in advance.  The key can.")
 (defvar-local s3-manager--transfer-status nil
   "Most recent progress line from a running transfer, or nil.")
 
+(defvar-local s3-manager--transfer-reporter nil
+  "Process that last reported progress in this buffer, or nil.")
+
 (defconst s3-manager--mark-char ?*
   "The general mark: what the transfer commands act on.
 Dired's character, for Dired's reason -- it selects, it does not

@@ -177,7 +177,7 @@ A recursive upload or S3-to-S3 copy does not ask: it already demands a typed
 
 ### Running operations
 
-The mode line shows what is running and, during a batch, how far it has got. `C-c C-k` cancels everything running from the buffer: what is already done stays done, and the listing is re-read. Killing a listing with operations running asks first and cancels them, and quitting Emacs asks too.
+The mode line shows what is running and, during a batch, how far it has got. `C-c C-k` cancels everything running from the buffer: what is already done stays done, and the profile's listings are re-read. Killing a listing with operations running asks first and cancels them, and quitting Emacs asks too.
 
 ### Two windows
 

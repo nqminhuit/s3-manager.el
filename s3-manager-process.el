@@ -251,8 +251,11 @@ Neither of its success or failure callbacks runs."
     (with-current-buffer buffer
       (when (memq proc s3-manager--operations)
         (setq s3-manager--operations (delq proc s3-manager--operations))
-        (unless s3-manager--operations
-          (setq s3-manager--transfer-status nil))
+        ;; Only its own line goes, so another transfer's does not flicker.
+        (when (or (null s3-manager--operations)
+                  (eq proc s3-manager--transfer-reporter))
+          (setq s3-manager--transfer-status nil
+                s3-manager--transfer-reporter nil))
         (force-mode-line-update)))))
 
 (defun s3-manager--cancel ()
@@ -294,7 +297,7 @@ boundaries do not align with segment boundaries, so an unterminated tail
 carries into the next call."
   (let ((carry ""))
     ;; Nothing is stored: a recursive transfer prints a line per object.
-    (lambda (_proc chunk)
+    (lambda (proc chunk)
       (let* ((segments (split-string (concat carry chunk) "[\r\n]"))
              (complete (butlast segments)))
         (setq carry (car (last segments)))
@@ -307,6 +310,7 @@ carries into the next call."
                                                           (list carry)))))))
           (when (s3-manager--current-p buffer generation)
             (with-current-buffer buffer
+              (setq s3-manager--transfer-reporter proc)
               (s3-manager--safe-funcall callback latest "on-progress"))))))))
 
 (cl-defun s3-manager--aws-async (args
@@ -394,55 +398,55 @@ TIMEOUT is seconds, or nil to wait indefinitely."
                  (cancelled afters)
                (dispatch-result))))
          (dispatch-result ()
-             (let ((stderr (s3-manager--redact (text stderr-buffer)))
-                   (command (s3-manager--command-string argv)))
-               (unwind-protect
-                   (cond
-                    ;; Killed by a signal.  `process-exit-status' then returns
-                    ;; the signal number, not an exit code: read as one, SIGHUP
-                    ;; and SIGINT become the "partial success" codes 1 and 2.
-                    (exit-signalled
-                     (deliver (list 's3-manager-cli-error command
-                                    (format "signal %s" exit-code)
-                                    (if (string-empty-p stderr)
-                                        (format "Terminated by signal %s"
-                                                exit-code)
-                                      stderr))
-                              nil))
-                    ((eql exit-code 130)
-                     ;; The CLI's SIGINT status, from someone else: our own
-                     ;; cancels never reach here.  Delivered as a failure, not
-                     ;; swallowed: callers release their state on that path,
-                     ;; and skipping it left transfers counted forever and
-                     ;; listings stuck loading.
-                     (message "S3: interrupted (%s)" (car args))
-                     (deliver (list 's3-manager-cli-error command exit-code
-                                    (if (string-empty-p stderr)
-                                        "Interrupted"
-                                      stderr))
-                              nil))
-                    ((eql exit-code 0)
-                     (condition-case parse-err
-                         (deliver nil (if parse
-                                          (s3-manager--parse-json stdout-buffer)
-                                        (text stdout-buffer)))
-                       (json-error
-                        (deliver (list 's3-manager-json-error command 0
-                                       (s3-manager--redact
-                                        (error-message-string parse-err)))
-                                 nil))))
-                    (t
-                     (deliver (list (if (and transfer-command
-                                             (memq exit-code '(1 2)))
-                                        's3-manager-partial-error
-                                      's3-manager-cli-error)
-                                    command exit-code stderr)
-                              nil)))
-                 (when (and (buffer-live-p origin)
-                            (eq (buffer-local-value 's3-manager--process origin)
-                                proc))
-                   (with-current-buffer origin (setq s3-manager--process nil)))
-                 (s3-manager--cleanup proc)))))
+           (let ((stderr (s3-manager--redact (text stderr-buffer)))
+                 (command (s3-manager--command-string argv)))
+             (unwind-protect
+                 (cond
+                  ;; Killed by a signal.  `process-exit-status' then returns
+                  ;; the signal number, not an exit code: read as one, SIGHUP
+                  ;; and SIGINT become the "partial success" codes 1 and 2.
+                  (exit-signalled
+                   (deliver (list 's3-manager-cli-error command
+                                  (format "signal %s" exit-code)
+                                  (if (string-empty-p stderr)
+                                      (format "Terminated by signal %s"
+                                              exit-code)
+                                    stderr))
+                            nil))
+                  ((eql exit-code 130)
+                   ;; The CLI's SIGINT status, from someone else: our own
+                   ;; cancels never reach here.  Delivered as a failure, not
+                   ;; swallowed: callers release their state on that path,
+                   ;; and skipping it left transfers counted forever and
+                   ;; listings stuck loading.
+                   (message "S3: interrupted (%s)" (car args))
+                   (deliver (list 's3-manager-cli-error command exit-code
+                                  (if (string-empty-p stderr)
+                                      "Interrupted"
+                                    stderr))
+                            nil))
+                  ((eql exit-code 0)
+                   (condition-case parse-err
+                       (deliver nil (if parse
+                                        (s3-manager--parse-json stdout-buffer)
+                                      (text stdout-buffer)))
+                     (json-error
+                      (deliver (list 's3-manager-json-error command 0
+                                     (s3-manager--redact
+                                      (error-message-string parse-err)))
+                               nil))))
+                  (t
+                   (deliver (list (if (and transfer-command
+                                           (memq exit-code '(1 2)))
+                                      's3-manager-partial-error
+                                    's3-manager-cli-error)
+                                  command exit-code stderr)
+                            nil)))
+               (when (and (buffer-live-p origin)
+                          (eq (buffer-local-value 's3-manager--process origin)
+                              proc))
+                 (with-current-buffer origin (setq s3-manager--process nil)))
+               (s3-manager--cleanup proc)))))
       ;; Explicit pipe and sentinel: a buffer for :stderr, or no sentinel,
       ;; makes Emacs insert "Process ... finished" into text we report
       ;; verbatim.  :coding is not inherited -- without it CRs become newlines

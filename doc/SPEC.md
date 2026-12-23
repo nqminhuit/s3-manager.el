@@ -417,9 +417,11 @@ progress once the buffer moved on; that is wrong. The mode-line indicator
 describes the *transfer*, not the listing, and a download that keeps running
 while the user browses elsewhere in the same bucket should keep reporting —
 otherwise the feedback disappears for the entire remainder of a long transfer.
-Killing the buffer is different. A buffer-local `kill-buffer-query-functions` entry asks `yes-or-no-p` when `s3-manager--operations` is not empty: yes cancels them all and kills the buffer, no keeps it. Without the question a batch would stop half way with nothing said.
+Killing the buffer is different. A buffer-local `kill-buffer-query-functions` entry asks `yes-or-no-p` when `s3-manager--operations` is not empty: yes cancels them all as `C-c C-k` does and kills the buffer, no keeps it. Without the question a batch would stop half way with nothing said.
 
-`C-c C-k` (`s3-manager-cancel`) does the same without killing anything. `s3-manager--interrupt` sends SIGINT, which lets the CLI abort multipart uploads and remove partial files where SIGKILL would not, and deletes the process and its stderr pipe if either is still alive after 5 seconds. No continuation runs, so a batch stops. When the last one has ended the profile's cache is purged and the listing re-read: what was already done stays done.
+`C-c C-k` (`s3-manager-cancel`) cancels them without killing anything. `s3-manager--interrupt` sends SIGINT, which lets the CLI abort multipart uploads and remove partial files where SIGKILL would not, and deletes the process and its stderr pipe if either is still alive after 5 seconds. No continuation runs, so a batch stops. When the last one has ended, the profile's cache is purged and then every live listing of that profile is re-read, since a cancelled copy or move changed its destination too; this happens even if the buffer cancelled from is gone. What was already done stays done.
+
+A cancel also drops the marks on what it may have removed: the keys a batch delete had deleted or had in flight (chunks not yet sent keep their flags, so `x` can finish), the key of a single-object `D`, and the source of a running move. A batch item that never started keeps its mark.
 
 Running operations are **listed**, not flagged, so that one finishing does
 not clear an indicator another still needs.
@@ -1124,7 +1126,7 @@ exactly the failure §9.5.1 describes from the other direction.
 The filter splits incoming text on `[\r\n]`, keeps the final non-empty segment,
 and assigns it to `s3-manager--transfer-status`, which `mode-line-process`
 displays. With a progress filter installed, stdout is not stored at all, so a long transfer
-costs no memory and scrolls nothing. The variable is reset to nil when the last running operation ends.
+costs no memory and scrolls nothing. The variable is reset to nil when the process that reported last ends, or when the last running operation does.
 
 `--progress-multiline` emits `\n`-separated progress instead and is a legitimate
 simpler alternative; it is not chosen here because the CR form lets the mode
@@ -1498,7 +1500,7 @@ data-integrity bug. The command in that report carries the profile and endpoint 
 
 A key counts as deleted when its chunk's request succeeded and it is not in `Errors`. A failed request stops the run, and its chunk and every unattempted one count as failed. At the end the marks of exactly the deleted keys are dropped (other flags, `*` marks and other listings are untouched), the listings are refreshed, per-key errors are reported, and the batch summary is the last message.
 
-A single `D` drops the key's mark on success only; it refreshes either way. A recursive `D` re-reads the whole subtree and every parent, on success and failure.
+A single `D` drops the key's mark on success or cancel, not on failure; success and failure both refresh. A recursive `D` re-reads the whole subtree and every parent, on success and failure.
 
 Confirmation prompt: `Delete 4 objects from s3://media/videos/ (a.mp4, b.mp4, c.mp4, …)? (y or n)`, naming at most three display names. With nothing flagged, `x` refuses with `Nothing flagged for deletion; d flags`.
 
@@ -1704,12 +1706,7 @@ above all — therefore stops the batch with nothing written rather than half of
 itself. `C`, `c` and `r` then share one `s3-manager--copy-batch`: offer, probe,
 confirm, run, so the three cannot drift apart.
 
-Marks survive a copy, as they do after `dired-do-copy` — the sources are still
-there — and are dropped by a move, all at once since a batch shares one source
-listing, because the source is gone and a mark
-keyed by a name that later belongs to something else would quietly enlarge the
-next batch. That includes a move that failed part-way, matching the single-job
-behaviour; the refresh that follows shows what is really still there.
+Marks survive a copy, as they do after `dired-do-copy` — the sources are still there — and are dropped by a move, each one as its job ends, because the source is gone and a mark keyed by a name that later belongs to something else would quietly enlarge the next batch. That includes a move that failed part-way or was cancelled; the refresh that follows shows what is really still there. A move in a batch that never started keeps its mark.
 
 **The guards are ours, and they run before anything is invoked.** Measured:
 `s3 cp SRC SRC` exits 0 having done nothing visible, and `s3 mv` catches only
