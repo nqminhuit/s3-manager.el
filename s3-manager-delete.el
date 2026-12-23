@@ -127,6 +127,13 @@ A failed request stops the run: its chunk and the rest stay undeleted."
        :profile profile
        :buffer (current-buffer)
        :name "s3-delete-objects"
+       :operation "deleting"
+       ;; The chunk in flight goes too: its outcome is unknown.
+       :on-cancel
+       (lambda ()
+         (s3-manager--forget-marks profile bucket
+                                   (s3-manager--parent-prefix (car keys))
+                                   (append deleted chunk)))
        :on-success
        (lambda (response)
          ;; delete-objects exits 0 even when individual keys fail, so the
@@ -171,17 +178,21 @@ A failed request stops the run: its chunk and the rest stay undeleted."
   "Delete the single object KEY, after confirmation."
   (unless (y-or-n-p (format "Delete %s? " (s3-manager--s3-uri key)))
     (user-error "Deletion aborted"))
-  (let ((profile s3-manager--profile)
-        (bucket s3-manager--bucket))
+  (let* ((profile s3-manager--profile)
+         (bucket s3-manager--bucket)
+         (forget (lambda ()
+                   (s3-manager--forget-marks
+                    profile bucket (s3-manager--parent-prefix key) (list key)))))
     (s3-manager--aws-async
      (s3-manager--s3api-args "delete-object" "--bucket" bucket "--key" key)
      :profile profile
      :buffer (current-buffer)
      :name "s3-delete-object"
+     :operation "deleting"
+     :on-cancel forget
      :on-success (lambda (_response)
                    (message "S3: deleted %s" (s3-manager--uri bucket key))
-                   (s3-manager--forget-marks
-                    profile bucket (s3-manager--parent-prefix key) (list key))
+                   (funcall forget)
                    (s3-manager--after-delete profile bucket (list key)))
      :on-error (lambda (err)
                  (s3-manager--report-error err "delete-object")
@@ -197,7 +208,10 @@ A failed request stops the run: its chunk and the rest stay undeleted."
   (let* ((profile s3-manager--profile)
          (bucket s3-manager--bucket)
          (uri (s3-manager--uri bucket prefix))
+         (forget (lambda ()
+                   (s3-manager--forget-marks-beneath profile bucket prefix)))
          (refresh (lambda ()
+                    (funcall forget)
                     (s3-manager--refresh-subtree profile bucket prefix)
                     (s3-manager--after-delete profile bucket (list prefix)))))
     (message "S3: deleting everything under %s..." uri)
@@ -213,6 +227,8 @@ A failed request stops the run: its chunk and the rest stay undeleted."
      ;; so a large prefix was killed mid-delete and reported as a timeout.
      :timeout s3-manager-transfer-timeout
      :name "s3-rm-recursive"
+     :operation "deleting"
+     :on-cancel forget
      :on-success (lambda (_output)
                    (message "S3: deleted everything under %s" uri)
                    (funcall refresh))

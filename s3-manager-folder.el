@@ -63,6 +63,7 @@ that key is left intact.  No local directory or temporary file is needed."
         ;; No listing registration or generation: navigation must not cancel
         ;; the write or redirect its completion to a different prefix.
         :name "s3-create-directory"
+        :operation "creating folder"
         :on-success
         (lambda (_output)
           (message "S3: created %s" uri)

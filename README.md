@@ -60,6 +60,7 @@ From GitHub:
 | `u` / `U` | unmark at point / unmark everything, either kind |
 | `D` | delete the object, or the prefix recursively |
 | `!` | show the accumulated error reports |
+| `C-c C-k` | cancel the operations running from this buffer |
 | `n` / `p` / `q` | next line / previous line / bury |
 
 **`C` downloads.** With nothing in the other window it prompts for a path; with
@@ -118,8 +119,7 @@ S3: 1 flagged -- x deletes, u unmarks
 Those name your own keys, not the defaults, so a rebinding is reflected.
 
 A batch asks once, not once per object: one destination, one existence check
-covering all of them, one confirmation naming what would be overwritten, one
-`aws` process at a time, and one summary. Marks survive a copy or a download —
+covering all of them, one confirmation naming what would be overwritten, up to `s3-manager-batch-jobs` transfers at a time, and one summary. Marks survive a copy or a download —
 the objects are still there — and are dropped by a move.
 
 One object and several differ where it matters. `c` on one offers its key, so
@@ -174,6 +174,10 @@ argument vector.
 A recursive upload or S3-to-S3 copy does not ask: it already demands a typed
 `yes`, and two questions for one action is worse than none. Set the option to
 `nil` to switch the offer off entirely.
+
+### Running operations
+
+The mode line shows what is running and, during a batch, how far it has got. `C-c C-k` cancels everything running from the buffer: what is already done stays done, and the profile's listings are re-read. Killing a listing with operations running asks first and cancels them, and quitting Emacs asks too.
 
 ### Two windows
 
@@ -239,6 +243,7 @@ Or from Emacs, with `s3-manager-endpoint-alist` / `s3-manager-endpoint-url`.
 | `s3-manager-download-directory` | `"~/Downloads/"` | fallback download target |
 | `s3-manager-view-max-size` | 10 MiB | above this, `RET` suggests `C` |
 | `s3-manager-large-transfer-size` | 100 MiB | above this, a transfer offers its `aws` command; `nil` never offers |
+| `s3-manager-batch-jobs` | `4` | transfers of a batch run at once |
 | `s3-manager-timeout` | `120` | seconds before a listing is abandoned |
 | `s3-manager-transfer-timeout` | `nil` | same for transfers; `nil` waits |
 | `s3-manager-cache-max-entries` | `200` | cached listings retained |

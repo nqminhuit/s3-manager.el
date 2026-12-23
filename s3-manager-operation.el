@@ -12,8 +12,8 @@
 
 ;; What download, upload, copy, delete and folder creation share: running a
 ;; transfer or a dry run, checking for existing objects, asking the late
-;; questions and sequencing a batch.  A transfer is neither registered nor
-;; generation-guarded, so navigating away cannot abort one.
+;; questions, running a batch and cancelling.  A transfer is neither
+;; registered nor generation-guarded, so navigating away cannot abort one.
 
 ;;; Code:
 
@@ -36,13 +36,6 @@ RECURSIVE adds `--recursive'; DRY-RUN previews instead of reporting progress."
             '("--progress-frequency" "1"))))
 
 ;;;; Transfers
-
-(defun s3-manager--transfer-finished ()
-  "Note that one transfer in this buffer has stopped."
-  (setq s3-manager--transfers (max 0 (1- s3-manager--transfers)))
-  (when (zerop s3-manager--transfers)
-    (setq s3-manager--transfer-status nil))
-  (force-mode-line-update))
 
 (defun s3-manager--large-transfer-p (size)
   "Return non-nil when a transfer of SIZE should offer its command.
@@ -85,14 +78,12 @@ transfer worth leaving Emacs for is duration and duration adds up."
           nil)
       (_ (user-error "Aborted")))))
 
-(defun s3-manager--transfer (args description &optional on-done on-failure)
+(defun s3-manager--transfer (args description &optional on-done on-failure
+                                  on-cancel)
   "Run the transfer ARGS, reporting progress in the current buffer.
 DESCRIPTION names the operation in messages and error reports.  ON-DONE
-runs after it succeeds, ON-FAILURE after it fails -- for releasing
-whatever the caller set up in advance."
-  (cl-incf s3-manager--transfers)
-  (setq s3-manager--transfer-status "starting")
-  (force-mode-line-update)
+runs after it succeeds, ON-FAILURE after it fails, ON-CANCEL after it is
+cancelled -- for releasing whatever the caller set up in advance."
   (message "S3: %s..." description)
   (s3-manager--aws-async
    args
@@ -104,17 +95,17 @@ whatever the caller set up in advance."
    ;; Not `s3-manager-timeout': that deadline runs from the start, so a
    ;; transfer big enough to outlast it is killed while healthy.
    :timeout s3-manager-transfer-timeout
-   :progress-stream 'stdout
+   ;; The description's first word: "downloading", "copying" and so on.
+   :operation (car (split-string description))
+   :on-cancel on-cancel
    :on-progress (lambda (segment)
                   (setq s3-manager--transfer-status
                         (s3-manager--format-progress segment))
                   (force-mode-line-update))
    :on-success (lambda (_output)
-                 (s3-manager--transfer-finished)
                  (message "S3: %s -- done" description)
                  (when on-done (funcall on-done)))
    :on-error (lambda (err)
-               (s3-manager--transfer-finished)
                (s3-manager--report-error err description)
                (when on-failure (funcall on-failure)))))
 
@@ -201,6 +192,7 @@ a sentinel and a branch may prompt.  CONTEXT names the operation there."
      ;; the user asked for this and must get an answer even after navigating,
      ;; which is why the caller captures what it needs beforehand.
      :name "s3-head-object"
+     :operation "checking"
      :on-success (lambda (response)
                    (s3-manager--prompt-later
                     origin (lambda () (funcall on-present response))
@@ -238,37 +230,6 @@ VERB is \"Upload\", \"Copy\" or \"Move\"."
          (user-error "%s" aborted))
        (funcall start)))))
 
-(defun s3-manager--probe-each (bucket keys existing unchecked done)
-  "Probe KEYS in BUCKET one at a time, then call DONE with EXISTING and UNCHECKED.
-BUCKET is explicit because a copy's destination need not be the bucket
-on screen; the profile is this buffer's and must be.
-
-Sequential: the ordering makes the confirmation reproducible, and the
-probes are dwarfed by the transfer that follows.  Collected rather than
-asked as they go, because a probe per object is bounded and a prompt per
-object is not."
-  (if (null keys)
-      (funcall done (nreverse existing) (nreverse unchecked))
-    (let ((key (car keys)) (rest (cdr keys)))
-      (s3-manager--aws-async
-       ;; The argv helper, not `s3-manager--head-object': these callbacks
-       ;; classify and chain rather than prompt, and its timer hop would defer
-       ;; every step of the batch for no reason.
-       (s3-manager--head-object-args bucket key)
-       :profile s3-manager--profile
-       :buffer (current-buffer)
-       :name "s3-head-object"
-       :on-success
-       (lambda (_response)
-         (s3-manager--probe-each bucket rest (cons key existing) unchecked done))
-       :on-error
-       (lambda (err)
-         (if (s3-manager--head-object-absent-p err)
-             (s3-manager--probe-each bucket rest existing unchecked done)
-           (s3-manager--record-error err "head-object")
-           (s3-manager--probe-each bucket rest existing (cons key unchecked)
-                                   done)))))))
-
 (defun s3-manager--batch-question (lead existing unchecked &optional note)
   "Return the one confirmation covering a batch.
 LEAD names the operation and its destination; EXISTING and UNCHECKED are
@@ -286,25 +247,127 @@ given, ends the question."
 
 ;;;; Batches
 
-(defun s3-manager--run-sequentially (items start finish)
-  "Run START on each of ITEMS in turn, then call FINISH with the failures.
-START receives one item and a continuation, and must call that
-continuation exactly once -- non-nil for success -- on *both* paths, or
-the batch stops there with the rest unattempted and no summary.  FINISH
-receives how many failed.
+(cl-defun s3-manager--run-batch (items start finish &optional width quiet)
+  "Run START on each of ITEMS, at most WIDTH at once, then call FINISH.
+WIDTH defaults to `s3-manager-batch-jobs'.  START receives one item and a
+continuation to call when it ends, non-nil for success; items start in
+order.  FINISH receives how many failed, a START that signalled among
+them.  Unless QUIET, say how far the batch has got."
+  (let ((buffer (current-buffer))
+        (width (max 1 (or width s3-manager-batch-jobs)))
+        (total (length items))
+        (pending items)
+        (running 0) (ended 0) (failed 0)
+        (pumping nil) (unreported nil) (finished nil))
+    (cl-labels
+        ((show (progress)
+           (when (and (> total 0) (buffer-live-p buffer))
+             (with-current-buffer buffer
+               (setq s3-manager--batch-progress progress)
+               (force-mode-line-update))))
+         (report ()
+           (when (and (not quiet) (< ended total))
+             (message "S3: %d of %d done%s" ended total
+                      (if (zerop failed) "" (format ", %d failed" failed)))))
+         (launch (item)
+           (let* ((called nil)
+                  (continue
+                   (lambda (ok)
+                     (unless called
+                       (setq called t
+                             running (1- running)
+                             ended (1+ ended)
+                             unreported t)
+                       (unless ok (setq failed (1+ failed)))
+                       (show (cons ended total))
+                       (pump)))))
+             (setq running (1+ running))
+             (condition-case err
+                 (funcall start item continue)
+               (error
+                (s3-manager--record-error
+                 (s3-manager--local-error "batch item" (error-message-string err))
+                 "batch")
+                (funcall continue nil)))))
+         (pump ()
+           ;; A loop guarded against re-entry, not recursion: items may end at once.
+           (unless pumping
+             (setq pumping t)
+             (unwind-protect
+                 (while (and pending (< running width) (buffer-live-p buffer))
+                   (let ((due unreported))
+                     (setq unreported nil)
+                     (with-current-buffer buffer (launch (pop pending)))
+                     ;; After the next start, whose message would hide this one.
+                     (when due (report))))
+               (setq pumping nil))
+             (when unreported
+               (setq unreported nil)
+               (report))
+             (when (and (not finished) (null pending) (zerop running))
+               (setq finished t)
+               (show nil)
+               (funcall finish failed)))))
+      (show (cons 0 total))
+      (pump))))
 
-Sequential: each transfer is an `aws' process holding a pipe and two
-buffers, and one listing can hand this hundreds of marked objects."
-  (let ((failed 0) (step nil))
-    (setq step
-          (lambda (remaining)
-            (if (null remaining)
-                (funcall finish failed)
-              (funcall start (car remaining)
-                       (lambda (ok)
-                         (unless ok (setq failed (1+ failed)))
-                         (funcall step (cdr remaining)))))))
-    (funcall step items)))
+(defconst s3-manager--probe-width 8
+  "How many existence checks run at once.
+Fixed: they transfer nothing, so CLI start-up is nearly all their cost.")
+
+(defun s3-manager--probe-each (bucket keys done)
+  "Probe KEYS in BUCKET, then call DONE with the existing and unchecked keys.
+Both are in KEYS order.  BUCKET is explicit because a copy's destination
+need not be the bucket on screen; the profile is this buffer's and must be.
+
+Collected rather than asked as they go, because a probe per object is
+bounded and a prompt per object is not."
+  ;; Unchecked until answered, so a probe that could not start is never read as absent.
+  (let ((probes (mapcar (lambda (key) (cons key 'unchecked)) keys)))
+    (s3-manager--run-batch
+     probes
+     (lambda (probe next)
+       (s3-manager--aws-async
+        ;; The argv helper, not `s3-manager--head-object': these callbacks
+        ;; classify rather than prompt, and its timer hop would defer
+        ;; every step of the batch for no reason.
+        (s3-manager--head-object-args bucket (car probe))
+        :profile s3-manager--profile
+        :buffer (current-buffer)
+        :name "s3-head-object"
+        :operation "checking"
+        :on-success (lambda (_response)
+                      (setcdr probe 'existing)
+                      (funcall next t))
+        :on-error (lambda (err)
+                    (if (s3-manager--head-object-absent-p err)
+                        (setcdr probe 'absent)
+                      (s3-manager--record-error err "head-object"))
+                    (funcall next t))))
+     (lambda (_failed)
+       (cl-flet ((keys-in (state)
+                   (mapcar #'car (seq-filter (lambda (probe)
+                                               (eq (cdr probe) state))
+                                             probes))))
+         (funcall done (keys-in 'existing) (keys-in 'unchecked))))
+     s3-manager--probe-width t)))
+
+;;;; Cancelling
+
+(defun s3-manager-cancel ()
+  "Cancel every operation running from this buffer.
+What has already been transferred or deleted is not undone."
+  (interactive)
+  (s3-manager--ensure-s3-buffer)
+  (unless s3-manager--operations
+    (user-error "Nothing is running"))
+  (when (y-or-n-p (format "Cancel %s (%s)?  What is already done stays done. "
+                          (s3-manager--count (length s3-manager--operations)
+                                             "running operation")
+                          (s3-manager--operation-labels)))
+    ;; Some may have ended, and others started, during the question.
+    (unless (s3-manager--cancel-operations)
+      (message "S3: nothing left to cancel"))))
 
 ;;;; Dry runs
 
@@ -319,6 +382,7 @@ A failure is reported with CONTEXT."
    ;; Enumerates a whole tree or prefix; no fixed deadline fits one.
    :timeout s3-manager-transfer-timeout
    :name "s3-dryrun"
+   :operation "previewing"
    :on-success (lambda (output)
                  (s3-manager--show-dry-run heading output))
    :on-error (lambda (err)
