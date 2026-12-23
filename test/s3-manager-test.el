@@ -2761,11 +2761,11 @@ and no Emacs file browser behaves that way."
   (s3-manager-test--with-clean-cache
     (let ((key '("p" nil "media" "")))
       (should (null (s3-manager--cache-get key)))
-      (s3-manager--cache-put key '(row) '(entry) "tok")
+      (s3-manager--cache-put key '(entry) "tok")
       (let ((page (s3-manager--cache-get key)))
-        (should (equal (s3-manager-page-rows page) '(row)))
         (should (equal (s3-manager-page-entries page) '(entry)))
-        (should (equal (s3-manager-page-next-token page) "tok")))
+        (should (equal (s3-manager-page-next-token page) "tok"))
+        (should (= 1 (s3-manager-page-pages page))))
       (s3-manager--cache-invalidate key)
       (should (null (s3-manager--cache-get key))))))
 
@@ -5836,8 +5836,7 @@ reprint put it -- which is what `s3-manager--goto-entry' would do."
   (s3-manager-test--in-object-buffer
     (let ((s3-manager--cache (make-hash-table :test #'equal)))
       ;; Serve from the cache, so the reload needs no process.
-      (s3-manager--cache-put (s3-manager--cache-key)
-                             tabulated-list-entries s3-manager--entries nil)
+      (s3-manager--cache-put (s3-manager--cache-key) s3-manager--entries nil)
       (goto-char (point-min))
       (s3-manager--reload nil "README.md")
       (should (equal (s3-manager-test--row-key-at-point) "README.md"))
@@ -5854,8 +5853,7 @@ otherwise a request from a transfer that finished late would fire on an
 unrelated listing."
   (s3-manager-test--in-object-buffer
     (let ((s3-manager--cache (make-hash-table :test #'equal)))
-      (s3-manager--cache-put (s3-manager--cache-key)
-                             tabulated-list-entries s3-manager--entries nil)
+      (s3-manager--cache-put (s3-manager--cache-key) s3-manager--entries nil)
       (setq s3-manager--restore-key "README.md")
       (s3-manager--reload)
       (should (null s3-manager--restore-key)))))
@@ -5865,10 +5863,511 @@ unrelated listing."
   (s3-manager-test--in-object-buffer
     (let ((s3-manager--cache (make-hash-table :test #'equal))
           (target (s3-manager--directory-entry "images/" "")))
-      (s3-manager--cache-put (s3-manager--cache-key)
-                             tabulated-list-entries s3-manager--entries nil)
+      (s3-manager--cache-put (s3-manager--cache-key) s3-manager--entries nil)
       (s3-manager--reload target "README.md")
       (should (equal (s3-manager-test--row-key-at-point) "images/")))))
+
+
+;;;; Pages, point and listings held by hand
+;;
+;; `s3-manager--aws-async' is replaced by a recorder: each request is kept
+;; with its callbacks, and the test answers it, in order, through the same
+;; generation check the transport applies.  No process starts.
+
+(defvar s3-manager-test--requests nil
+  "Requests the stubbed `s3-manager--aws-async' has received, oldest first.
+Each is (ARGS . KEYWORDS), KEYWORDS being the call's keyword plist.")
+
+(defun s3-manager-test--record-request (args &rest keys)
+  "Stand in for `s3-manager--aws-async': keep ARGS and KEYS, run nothing."
+  (setq s3-manager-test--requests
+        (append s3-manager-test--requests (list (cons args keys))))
+  nil)
+
+(defmacro s3-manager-test--with-manual-listing (&rest body)
+  "Run BODY with listing requests recorded in `s3-manager-test--requests'."
+  (declare (indent 0))
+  `(let ((s3-manager--cache (make-hash-table :test #'equal))
+         (s3-manager-cache-max-entries 200)
+         (s3-manager-cache-max-rows 100000)
+         (s3-manager-endpoint-url nil)
+         (s3-manager-endpoint-alist nil)
+         (s3-manager-test--requests nil))
+     (cl-letf (((symbol-function 's3-manager--aws-async)
+                #'s3-manager-test--record-request))
+       ,@body)))
+
+(defmacro s3-manager-test--in-manual-listing (buffer &rest body)
+  "Run BODY in BUFFER, a fresh root listing of media whose first request is pending.
+BUFFER is killed afterwards."
+  (declare (indent 1))
+  `(s3-manager-test--with-manual-listing
+     (let ((,buffer (s3-manager--object-buffer "production" "media" "")))
+       (unwind-protect
+           (with-current-buffer ,buffer ,@body)
+         (kill-buffer ,buffer)))))
+
+(defmacro s3-manager-test--messages (&rest body)
+  "Run BODY and return the messages it gives, oldest first."
+  (declare (indent 0))
+  `(let ((messages nil))
+     (cl-letf (((symbol-function 'message)
+                (lambda (fmt &rest args)
+                  (push (apply #'format fmt args) messages))))
+       ,@body)
+     (nreverse messages)))
+
+(defmacro s3-manager-test--with-two-windows (buffer &rest body)
+  "Run BODY with win-a and win-b showing BUFFER and win-c selected.
+Window configuration is restored afterwards."
+  (declare (indent 1))
+  `(let ((other (generate-new-buffer " *s3-test-other*")))
+     (unwind-protect
+         (save-window-excursion
+           (delete-other-windows)
+           (let* ((win-a (selected-window))
+                  (win-b (split-window win-a nil 'below))
+                  (win-c (split-window win-b nil 'below)))
+             (set-window-buffer win-a ,buffer)
+             (set-window-buffer win-b ,buffer)
+             (set-window-buffer win-c other)
+             (select-window win-c)
+             ,@body))
+       (kill-buffer other))))
+
+(defun s3-manager-test--deliver (index callback &rest args)
+  "Call request INDEX's CALLBACK with ARGS in its origin buffer, as the transport would.
+Like the transport, drop the call once the origin has moved on.  Return
+non-nil when it was made."
+  (let* ((keys (cdr (nth index s3-manager-test--requests)))
+         (buffer (plist-get keys :buffer)))
+    (when (s3-manager--current-p buffer (plist-get keys :generation))
+      (with-current-buffer buffer
+        (apply (plist-get keys callback) args))
+      t)))
+
+(defun s3-manager-test--answer (index response)
+  "Answer request INDEX with RESPONSE; return non-nil when it was delivered."
+  (s3-manager-test--deliver index :on-success response))
+
+(defun s3-manager-test--answer-last (response)
+  "Answer the most recent request with RESPONSE."
+  (s3-manager-test--answer (1- (length s3-manager-test--requests)) response))
+
+(defun s3-manager-test--fail (index)
+  "Fail request INDEX; return non-nil when the failure was delivered."
+  (s3-manager-test--deliver index :on-error '(error "boom")))
+
+(defun s3-manager-test--token (index)
+  "Return the continuation token sent with request INDEX, or nil."
+  (let ((json (cadr (member "--cli-input-json"
+                            (car (nth index s3-manager-test--requests))))))
+    (and json
+         (alist-get 'ContinuationToken
+                    (json-parse-string json :object-type 'alist)))))
+
+(defun s3-manager-test--page (objects &optional next)
+  "Return a `list-objects-v2' response of OBJECTS, (KEY . SIZE) pairs.
+NEXT is the continuation token, nil when the listing is complete."
+  `((Contents . ,(mapcar (lambda (object)
+                           `((Key . ,(car object))
+                             (Size . ,(cdr object))
+                             (LastModified . "2026-09-01T00:00:00+00:00")))
+                         objects))
+    (NextContinuationToken . ,next)))
+
+(defun s3-manager-test--keys-page (keys &optional next)
+  "Return a `list-objects-v2' response of objects KEYS, continuing at NEXT."
+  (s3-manager-test--page (mapcar (lambda (key) (cons key 10)) keys) next))
+
+(defun s3-manager-test--abc-page ()
+  "Return a response holding a.txt, b.txt and c.txt, sized 10, 20 and 30."
+  (s3-manager-test--page '(("a.txt" . 10) ("b.txt" . 20) ("c.txt" . 30))))
+
+(defun s3-manager-test--load-three-pages ()
+  "Load three pages into the current listing, one request each, as `+' does."
+  (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+  (s3-manager-load-more)
+  (s3-manager-test--answer 1 (s3-manager-test--keys-page '("c.txt") "t2"))
+  (s3-manager-load-more)
+  (s3-manager-test--answer 2 (s3-manager-test--keys-page '("d.txt") "t3")))
+
+(defun s3-manager-test--position-of (key)
+  "Return the position of the row for KEY in the current buffer."
+  (save-excursion (s3-manager--goto-key key) (point)))
+
+(defun s3-manager-test--key-at (position)
+  "Return the S3 key of the row at POSITION in the current buffer."
+  (save-excursion (goto-char position) (s3-manager-test--row-key-at-point)))
+
+(defun s3-manager-test--key-in-window (window)
+  "Return the S3 key of the row WINDOW shows its point on."
+  (with-current-buffer (window-buffer window)
+    (s3-manager-test--key-at (window-point window))))
+
+(ert-deftest s3-manager-test-refresh-refetches-every-loaded-page ()
+  "A refresh chains through all three pages and renders them once, at the end."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--load-three-pages)
+    (should (= 3 s3-manager--pages))
+    (s3-manager-refresh)
+    (should (= 4 (length s3-manager-test--requests)))
+    (should (null (s3-manager-test--token 3)))
+    (let ((shown (buffer-string)))
+      (s3-manager-test--answer 3 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+      (should (= 5 (length s3-manager-test--requests)))
+      (should (equal (s3-manager-test--token 4) "t1"))
+      (s3-manager-test--answer 4 (s3-manager-test--keys-page '("c.txt") "t2"))
+      (should (= 6 (length s3-manager-test--requests)))
+      (should (equal (s3-manager-test--token 5) "t2"))
+      (should (equal (buffer-string) shown))
+      (s3-manager-test--answer 5 (s3-manager-test--keys-page '("d.txt") "t3"))
+      (should (equal (s3-manager-test--printed-keys)
+                     '("a.txt" "b.txt" "c.txt" "d.txt")))
+      (should (= 3 s3-manager--pages)))))
+
+(ert-deftest s3-manager-test-refresh-stops-where-the-listing-now-ends ()
+  "A refresh whose listing ends at the second page makes two requests and no third."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--load-three-pages)
+    (s3-manager-refresh)
+    (s3-manager-test--answer 3 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+    (s3-manager-test--answer 4 (s3-manager-test--keys-page '("c.txt")))
+    (should (= 5 (length s3-manager-test--requests)))
+    (should (null s3-manager--next-token))
+    (should (= 2 s3-manager--pages))
+    (should (equal (s3-manager-test--printed-keys) '("a.txt" "b.txt" "c.txt")))))
+
+(ert-deftest s3-manager-test-prefix-count-loads-that-many-pages-in-one-render ()
+  "`C-u 3 +' chains three requests, appends in order and reports each page."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+    (let ((messages
+           (s3-manager-test--messages
+            (s3-manager-load-more 3)
+            (s3-manager-test--answer 1 (s3-manager-test--keys-page '("c.txt") "t2"))
+            (s3-manager-test--answer 2 (s3-manager-test--keys-page '("d.txt") "t3"))
+            (s3-manager-test--answer 3 (s3-manager-test--keys-page '("e.txt"))))))
+      (should (= 4 (length s3-manager-test--requests)))
+      (should (equal (mapcar (lambda (index) (s3-manager-test--token index))
+                             '(1 2 3))
+                     '("t1" "t2" "t3")))
+      (should (equal (s3-manager-test--printed-keys)
+                     '("a.txt" "b.txt" "c.txt" "d.txt" "e.txt")))
+      (should (equal messages '("S3: loaded 1 of 3 pages"
+                                "S3: loaded 2 of 3 pages"
+                                "S3: loaded 3 of 3 pages")))
+      (should (= 4 s3-manager--pages)))))
+
+(ert-deftest s3-manager-test-one-page-unless-the-prefix-asks-for-more ()
+  "A plain `+', a count of 0 and a negative count each send one request, silently."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt") "t1"))
+    (let ((messages
+           (s3-manager-test--messages
+            (s3-manager-load-more)
+            (s3-manager-test--answer 1 (s3-manager-test--keys-page '("b.txt") "t2"))
+            (s3-manager-load-more 0)
+            (s3-manager-test--answer 2 (s3-manager-test--keys-page '("c.txt") "t3"))
+            (s3-manager-load-more -2)
+            (s3-manager-test--answer 3 (s3-manager-test--keys-page '("d.txt") "t4")))))
+      (should (= 4 (length s3-manager-test--requests)))
+      (should (null messages))
+      (should (equal (s3-manager-test--printed-keys)
+                     '("a.txt" "b.txt" "c.txt" "d.txt"))))))
+
+(ert-deftest s3-manager-test-refresh-of-several-pages-says-nothing-of-progress ()
+  "A refresh of three pages reports no page count."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--load-three-pages)
+    (let ((messages
+           (s3-manager-test--messages
+            (s3-manager-refresh)
+            (s3-manager-test--answer 3 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+            (s3-manager-test--answer 4 (s3-manager-test--keys-page '("c.txt") "t2"))
+            (s3-manager-test--answer 5 (s3-manager-test--keys-page '("d.txt") "t3")))))
+      (should-not (seq-some (lambda (message) (string-match-p "loaded" message))
+                            messages)))))
+
+(ert-deftest s3-manager-test-refresh-keeps-only-the-pages-that-arrived ()
+  "When the second page of a refresh fails, the first is shown and its token is kept."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--load-three-pages)
+    (let ((reported nil))
+      (cl-letf (((symbol-function 's3-manager--report-error)
+                 (lambda (_err &optional context) (push context reported))))
+        (s3-manager-refresh)
+        (s3-manager-test--answer 3 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+        (should (s3-manager-test--fail 4)))
+      (should (equal (s3-manager-test--printed-keys) '("a.txt" "b.txt")))
+      (should (equal s3-manager--next-token "t1"))
+      (should (eq s3-manager--status 'error))
+      (should (equal reported '("list-objects-v2"))))))
+
+(ert-deftest s3-manager-test-failed-page-of-load-more-keeps-rows-and-the-good-pages ()
+  "A failed page of `C-u 3 +' keeps the rows shown and the pages that arrived."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+    (let ((reported nil))
+      (cl-letf (((symbol-function 's3-manager--report-error)
+                 (lambda (_err &optional context) (push context reported))))
+        (s3-manager-load-more 3)
+        (s3-manager-test--answer 1 (s3-manager-test--keys-page '("c.txt") "t2"))
+        (should (s3-manager-test--fail 2)))
+      (should (equal (s3-manager-test--printed-keys) '("a.txt" "b.txt" "c.txt")))
+      (should (equal s3-manager--next-token "t2"))
+      (should (eq s3-manager--status 'error))
+      (should (equal reported '("list-objects-v2"))))))
+
+(ert-deftest s3-manager-test-failed-first-page-of-refresh-keeps-old-rows-and-token ()
+  "A refresh whose first page fails leaves the rows, the token and the count alone."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+    (s3-manager-load-more)
+    (s3-manager-test--answer 1 (s3-manager-test--keys-page '("c.txt") "t2"))
+    (let ((shown (buffer-string)))
+      (cl-letf (((symbol-function 's3-manager--report-error) #'ignore))
+        (s3-manager-refresh)
+        (should (s3-manager-test--fail 2)))
+      (should (equal (buffer-string) shown))
+      (should (equal s3-manager--next-token "t2"))
+      (should (= 2 s3-manager--pages))
+      (should (eq s3-manager--status 'error)))))
+
+(ert-deftest s3-manager-test-prefix-change-mid-chain-drops-the-old-chain ()
+  "Once the prefix moves on, a page of the old chain is neither requested nor shown."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+    (s3-manager-load-more 3)
+    (s3-manager--set-prefix "videos/")
+    (s3-manager--reload)
+    (should (= 3 (length s3-manager-test--requests)))
+    (should-not (s3-manager-test--answer 1 (s3-manager-test--keys-page '("c.txt") "t2")))
+    (should (= 3 (length s3-manager-test--requests)))
+    (should (s3-manager-test--answer 2 (s3-manager-test--keys-page '("videos/v.mp4"))))
+    (should (equal (s3-manager-test--printed-keys) '("videos/v.mp4")))
+    (should (= 1 s3-manager--pages))))
+
+(ert-deftest s3-manager-test-returning-to-a-prefix-restores-its-count-rows-and-token ()
+  "A prefix left and returned to comes back from the cache as it was."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--keys-page '("a.txt" "b.txt") "t1"))
+    (s3-manager-load-more)
+    (s3-manager-test--answer 1 (s3-manager-test--keys-page '("c.txt") "t2"))
+    (should (= 2 s3-manager--pages))
+    (s3-manager--object-buffer "production" "media" "videos/")
+    (s3-manager-test--answer 2 (s3-manager-test--keys-page '("videos/v.mp4")))
+    (should (= 1 s3-manager--pages))
+    (s3-manager--object-buffer "production" "media" "")
+    (should (= 3 (length s3-manager-test--requests)))
+    (should (= 2 s3-manager--pages))
+    (should (equal s3-manager--next-token "t2"))
+    (should (equal (s3-manager-test--printed-keys) '("a.txt" "b.txt" "c.txt")))))
+
+(ert-deftest s3-manager-test-refresh-keeps-point-on-its-row-and-column ()
+  "A row that survives a refresh keeps point, in the same column."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (s3-manager--goto-key "b.txt")
+    (move-to-column 34)
+    (let ((column (current-column)))
+      (s3-manager-refresh)
+      (s3-manager-test--answer-last
+       (s3-manager-test--page '(("a.txt" . 10) ("b.txt" . 99) ("c.txt" . 30))))
+      (should (equal (s3-manager-test--row-key-at-point) "b.txt"))
+      (should (= column (current-column))))))
+
+(ert-deftest s3-manager-test-point-moves-to-the-row-below-a-deleted-one ()
+  "When the row at point is gone, point goes to the row below it."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (s3-manager--goto-key "b.txt")
+    (s3-manager-refresh)
+    (s3-manager-test--answer-last
+     (s3-manager-test--page '(("a.txt" . 10) ("c.txt" . 30))))
+    (should (equal (s3-manager-test--row-key-at-point) "c.txt"))))
+
+(ert-deftest s3-manager-test-point-moves-to-the-nearest-row-above-when-none-below ()
+  "When the row at point and all below it are gone, point goes to the row above."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (s3-manager--goto-key "b.txt")
+    (s3-manager-refresh)
+    (s3-manager-test--answer-last (s3-manager-test--page '(("a.txt" . 10))))
+    (should (equal (s3-manager-test--row-key-at-point) "a.txt"))))
+
+(ert-deftest s3-manager-test-point-on-column-titles-goes-to-the-first-entry ()
+  "Point on the column titles has no row to follow, so a refresh takes it to the first entry."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (goto-char (point-min))
+    (s3-manager-refresh)
+    (s3-manager-test--answer-last (s3-manager-test--abc-page))
+    (should (equal (s3-manager-test--row-key-at-point) "a.txt"))))
+
+(ert-deftest s3-manager-test-new-prefix-puts-point-on-the-first-entry ()
+  "Showing another prefix puts point on its first entry, not on an old row."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (s3-manager--goto-key "b.txt")
+    (s3-manager--object-buffer "production" "media" "videos/")
+    (s3-manager-test--answer-last
+     (s3-manager-test--keys-page '("videos/x.mp4" "videos/y.mp4")))
+    (should (equal (s3-manager-test--row-key-at-point) "videos/x.mp4"))))
+
+(ert-deftest s3-manager-test-empty-listing-puts-point-at-point-min ()
+  "A refresh that empties the listing leaves point at `point-min'."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (s3-manager--goto-key "b.txt")
+    (s3-manager-refresh)
+    (s3-manager-test--answer-last (s3-manager-test--page nil))
+    (should (= (point-min) (point)))))
+
+(ert-deftest s3-manager-test-forgotten-mark-leaves-point-on-a-markable-row ()
+  "Deleting the last object, marked and at point, leaves point on a row a mark can use.
+Point must not fall past the rows onto the blank line below them."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (s3-manager--goto-key "c.txt")
+    (s3-manager-mark)
+    (should (eql (gethash "c.txt" s3-manager--marks) s3-manager--mark-char))
+    (s3-manager--forget-marks "production" "media" "" '("c.txt"))
+    (should-not (gethash "c.txt" s3-manager--marks))
+    (s3-manager-refresh)
+    (s3-manager-test--answer-last
+     (s3-manager-test--page '(("a.txt" . 10) ("b.txt" . 20))))
+    (should (equal (s3-manager-test--row-key-at-point) "b.txt"))
+    (s3-manager-mark)
+    (should (eql (gethash "b.txt" s3-manager--marks) s3-manager--mark-char))))
+
+(ert-deftest s3-manager-test-each-window-keeps-its-own-row-on-refresh ()
+  "Two windows on one listing each keep the row their own point was on."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (let ((b-point (s3-manager-test--position-of "b.txt"))
+          (c-point (s3-manager-test--position-of "c.txt")))
+      (s3-manager-test--with-two-windows buffer
+        (set-window-point win-a b-point)
+        (set-window-point win-b c-point)
+        (with-current-buffer buffer
+          (s3-manager-refresh))
+        (s3-manager-test--answer-last
+         (s3-manager-test--page '(("a.txt" . 10) ("b.txt" . 99) ("c.txt" . 30))))
+        (should (equal (s3-manager-test--key-in-window win-a) "b.txt"))
+        (should (equal (s3-manager-test--key-in-window win-b) "c.txt"))))))
+
+(ert-deftest s3-manager-test-explicit-key-moves-every-window-to-it ()
+  "A reload asking for a key puts every window showing the listing on that row."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (let ((b-point (s3-manager-test--position-of "b.txt"))
+          (c-point (s3-manager-test--position-of "c.txt")))
+      (s3-manager-test--with-two-windows buffer
+        (set-window-point win-a b-point)
+        (set-window-point win-b c-point)
+        (with-current-buffer buffer
+          (s3-manager--reload nil "c.txt"))
+        (should (= 1 (length s3-manager-test--requests)))
+        (should (equal (s3-manager-test--key-in-window win-a) "c.txt"))
+        (should (equal (s3-manager-test--key-in-window win-b) "c.txt"))))))
+
+(ert-deftest s3-manager-test-missing-key-leaves-each-window-on-its-row ()
+  "A key absent from the listing does not pull any window away from its row."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer 0 (s3-manager-test--abc-page))
+    (let ((b-point (s3-manager-test--position-of "b.txt"))
+          (c-point (s3-manager-test--position-of "c.txt")))
+      (s3-manager-test--with-two-windows buffer
+        (set-window-point win-a b-point)
+        (set-window-point win-b c-point)
+        (with-current-buffer buffer
+          (s3-manager--reload nil "gone.txt"))
+        (should (equal (s3-manager-test--key-in-window win-a) "b.txt"))
+        (should (equal (s3-manager-test--key-in-window win-b) "c.txt"))))))
+
+(ert-deftest s3-manager-test-row-cap-drops-only-the-oldest-listing ()
+  "Storing listings of 3, 3 and 2 rows under a cap of 5 drops only the first."
+  (let ((s3-manager--cache (make-hash-table :test #'equal))
+        (s3-manager-cache-max-entries 200)
+        (s3-manager-cache-max-rows 5)
+        (clock 0))
+    (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (cl-incf clock))))
+      (s3-manager--cache-put '("p" nil "m" "one/") (make-list 3 'row) nil)
+      (s3-manager--cache-put '("p" nil "m" "two/") (make-list 3 'row) nil)
+      (s3-manager--cache-put '("p" nil "m" "three/") (make-list 2 'row) nil))
+    (should-not (s3-manager--cache-get '("p" nil "m" "one/")))
+    (should (s3-manager--cache-get '("p" nil "m" "two/")))
+    (should (s3-manager--cache-get '("p" nil "m" "three/")))
+    (should (= 2 (hash-table-count s3-manager--cache)))))
+
+(ert-deftest s3-manager-test-newest-listing-is-kept-even-over-the-row-cap ()
+  "One listing above the row cap is kept, and nothing else with it."
+  (let ((s3-manager--cache (make-hash-table :test #'equal))
+        (s3-manager-cache-max-entries 200)
+        (s3-manager-cache-max-rows 5)
+        (clock 0))
+    (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (cl-incf clock))))
+      (s3-manager--cache-put '("p" nil "m" "one/") (make-list 2 'row) nil)
+      (s3-manager--cache-put '("p" nil "m" "two/") (make-list 9 'row) nil))
+    (should-not (s3-manager--cache-get '("p" nil "m" "one/")))
+    (should (s3-manager--cache-get '("p" nil "m" "two/")))
+    (should (= 1 (hash-table-count s3-manager--cache)))))
+
+(ert-deftest s3-manager-test-entry-cap-still-applies-beside-the-row-cap ()
+  "The listing-count cap still evicts, and neither option is changed by it."
+  (let ((s3-manager--cache (make-hash-table :test #'equal))
+        (s3-manager-cache-max-entries 2)
+        (s3-manager-cache-max-rows 100000)
+        (clock 0))
+    (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (cl-incf clock))))
+      (s3-manager--cache-put '("p" nil "m" "one/") (list 'row) nil)
+      (s3-manager--cache-put '("p" nil "m" "two/") (list 'row) nil)
+      (s3-manager--cache-put '("p" nil "m" "three/") (list 'row) nil))
+    (should-not (s3-manager--cache-get '("p" nil "m" "one/")))
+    (should (s3-manager--cache-get '("p" nil "m" "two/")))
+    (should (s3-manager--cache-get '("p" nil "m" "three/")))
+    (should (= 2 (hash-table-count s3-manager--cache)))
+    (should (= 2 s3-manager-cache-max-entries))
+    (should (= 100000 s3-manager-cache-max-rows))))
+
+(ert-deftest s3-manager-test-cached-bucket-list-comes-back-with-its-rows ()
+  "A bucket list served from the cache shows its buckets and no objects."
+  (s3-manager-test--with-manual-listing
+    (let ((buffer (s3-manager--bucket-buffer "production")))
+      (unwind-protect
+          (with-current-buffer buffer
+            (s3-manager-test--answer 0 (s3-manager-test--json "list-buckets.json"))
+            (s3-manager--reload)
+            (should (= 1 (length s3-manager-test--requests)))
+            (should (equal (sort (mapcar #'car tabulated-list-entries) #'string<)
+                           '("backups" "media")))
+            (should (null s3-manager--entries)))
+        (kill-buffer buffer)))))
+
+(ert-deftest s3-manager-test-bucket-list-keeps-its-sort-across-a-visit ()
+  "A bucket list re-sorted by the user keeps that sort after a visit to a bucket."
+  (s3-manager-test--with-manual-listing
+    (let ((buckets (s3-manager--bucket-buffer "production"))
+          (opened nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'pop-to-buffer-same-window)
+                     (lambda (buffer &rest _) (set-buffer buffer))))
+            (with-current-buffer buckets
+              (s3-manager-test--answer 0 (s3-manager-test--json "list-buckets.json"))
+              (setq tabulated-list-sort-key '("Created" . t))
+              (s3-manager--goto-entry "media")
+              (s3-manager-open))
+            (setq opened (get-buffer (s3-manager--buffer-name "production" "media")))
+            (with-current-buffer opened
+              (s3-manager-test--answer 1 (s3-manager-test--keys-page '("a.txt")))
+              (s3-manager-up))
+            (with-current-buffer buckets
+              (should (equal tabulated-list-sort-key '("Created" . t)))
+              (should (equal (mapcar #'car tabulated-list-entries)
+                             '("media" "backups")))))
+        (when (buffer-live-p opened) (kill-buffer opened))
+        (kill-buffer buckets)))))
 
 
 ;;;; Dry runs
