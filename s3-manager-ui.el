@@ -582,7 +582,8 @@ already fetched, newest first."
                          pages))
             (done (length pages))
             (next (alist-get 'NextContinuationToken response)))
-       (when (> total 1)
+       ;; Not on a reload, which would hide the outcome of the write before it.
+       (when (and append (> total 1))
          (message "S3: loaded %d of %d pages" done total))
        (if (and next (< done total))
            (s3-manager--fetch-pages total next append pages)
