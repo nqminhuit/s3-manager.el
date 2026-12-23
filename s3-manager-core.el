@@ -125,10 +125,10 @@ older versions ignore it silently and send every request to AWS.")
               's3-manager-error)
 
 
-;;;; Buffer-local state
+;;;; Transport state
 ;;
-;; Only the two variables the transport's own contract refers to are defined
-;; here.  Everything the major mode owns arrives with the major mode.
+;; The two variables the transport's own contract refers to; the major mode's
+;; buffer-local state is defined further down.
 
 (defvar-local s3-manager--generation 0
   "Monotonic counter of requests issued from this buffer.
@@ -273,6 +273,16 @@ another window -- never stealing the selected one."
     (message "S3: %s -- see %s" summary s3-manager--error-buffer)
     summary))
 
+(defun s3-manager--batch-summary (verb noun total failed)
+  "Say how a batch of TOTAL ended, FAILED of them not having succeeded.
+VERB is the past tense naming what happened; NOUN names one item.  A
+failed item ran and failed, or was never attempted; a batch is not
+atomic, so those are counted apart and the report buffer is named."
+  (if (zerop failed)
+      (message "S3: %s %s" verb (s3-manager--count total noun))
+    (message "S3: %s %d, %d failed -- see %s"
+             verb (- total failed) failed s3-manager--error-buffer)))
+
 ;;;###autoload
 (defun s3-manager-show-errors ()
   "Display the accumulated AWS CLI failure reports."
@@ -381,6 +391,14 @@ several files at once must refuse instead: two unsafe names would
 collide on the stand-in."
   (if (s3-manager--safe-leaf-p name) name "s3-object"))
 
+(defun s3-manager--local-path (display-name directory)
+  "Return the local path for DISPLAY-NAME inside DIRECTORY.
+The one way to join an S3 name to a local directory."
+  ;; `file-name-concat' rather than `expand-file-name': no tilde expansion, so
+  ;; the result cannot leave DIRECTORY even if the guard weakens.
+  (file-name-concat directory
+                    (s3-manager--safe-leaf (s3-manager--leaf-of display-name))))
+
 (defun s3-manager--parent-prefix (prefix)
   "Return the prefix one level above PREFIX, or the empty string."
   (if (string-empty-p prefix)
@@ -393,6 +411,10 @@ collide on the stand-in."
 
 
 ;;;; Rendering helpers
+
+(defun s3-manager--count (n noun &optional plural)
+  "Return N and NOUN, using PLURAL, by default NOUN plus \"s\", unless N is 1."
+  (format "%d %s" n (if (= n 1) noun (or plural (concat noun "s")))))
 
 (defun s3-manager--name-some (names)
   "Join the first three NAMES, with an ellipsis when there are more."
@@ -474,8 +496,8 @@ here puts a credential on a command line, but an endpoint carrying
              (unless (equal commands masked)
                (concat "\nCredential-shaped text was masked above, so this"
                        " is no longer\nthe command that would have run.\n"))))
-    (message "S3: %d command%s copied to the kill ring"
-             total (if (= total 1) "" "s"))))
+    (message "S3: %s copied to the kill ring"
+             (s3-manager--count total "command"))))
 
 (defun s3-manager--show-report (buffer heading body)
   "Display BODY under HEADING in BUFFER, replacing what was there.
@@ -524,71 +546,6 @@ what would reach the CLI as a mystery is refused."
     (when (string-match-p "[[:space:]]" bucket)
       (user-error "Not a bucket name: %s" bucket))
     (cons bucket key)))
-
-(defun s3-manager--copy-key (typed leaf directory)
-  "Return the destination key for TYPED, an S3 destination the user gave.
-LEAF is the source's own last segment, DIRECTORY non-nil when the source
-is a prefix rather than an object.
-
-TYPED is honoured -- what the prompt showed is what happens -- bar two
-normalisations neither of which can change a key that was meant: an
-object aimed at a prefix goes into it under LEAF, and a prefix
-destination always gains a trailing slash.  That slash is load-bearing
-for `--recursive' and for `s3 mv' own self-copy guard, which compares
-the two URIs as typed; both measured in spec section 11.10."
-  (cond
-   (directory
-    (cond ((string-empty-p typed) typed) ; the bucket root, deliberately
-          ((string-suffix-p "/" typed) typed)
-          (t (concat typed "/"))))
-   ((or (string-empty-p typed) (string-suffix-p "/" typed))
-    (concat typed leaf))
-   (t typed)))
-
-(defun s3-manager--key-into (prefix leaf)
-  "Return the key placing LEAF inside PREFIX.
-The rule for \"copy this into that\", shared by `C' and by the
-destination `c' offers for editing so the two cannot disagree.
-`s3-manager--copy-key' deliberately does not do it: a rename means the
-key as typed."
-  (concat prefix leaf))
-
-(defun s3-manager--plain-bucket-p (bucket)
-  "Return non-nil when BUCKET is a plain bucket name.
-An access point ARN or alias can resolve to the same bucket under
-another name, which no string comparison can see -- and the CLI warns
-that an `s3 mv' between two such names can delete the object.  Refusing
-them costs no API call."
-  (and (not (string-empty-p bucket))
-       (not (string-search ":" bucket))
-       (not (string-suffix-p "-s3alias" bucket))
-       (not (string-suffix-p "--op-s3" bucket))))
-
-(defun s3-manager--check-destination (source-bucket source-key bucket key
-                                                    directory)
-  "Signal unless KEY in BUCKET is a sane destination for SOURCE-KEY.
-SOURCE-BUCKET holds the source; DIRECTORY is non-nil for a recursive
-operation.  KEY has already been through `s3-manager--copy-key', which
-is what makes the comparison meaningful.
-
-Ours rather than the CLI's: `s3 cp' onto its own source exits 0 having
-done nothing, and `s3 mv' catches only some spellings of it."
-  (unless (s3-manager--plain-bucket-p bucket)
-    (user-error "Refusing an access point or ARN as a destination: %s" bucket))
-  (when (equal bucket source-bucket)
-    (when (equal key source-key)
-      (user-error "Source and destination are the same: %s"
-                  (s3-manager--uri bucket key)))
-    ;; Only prefixes can overlap; two object keys either match or do not.
-    (when directory
-      (when (string-prefix-p source-key key)
-        (user-error "Destination %s is inside the source %s"
-                    (s3-manager--uri bucket key)
-                    (s3-manager--uri source-bucket source-key)))
-      (when (string-prefix-p key source-key)
-        (user-error "Source %s is inside the destination %s"
-                    (s3-manager--uri source-bucket source-key)
-                    (s3-manager--uri bucket key))))))
 
 (provide 's3-manager-core)
 

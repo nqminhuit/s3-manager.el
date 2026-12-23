@@ -165,7 +165,7 @@ whatever the caller set up in advance."
     (let ((destination
            ;; Naming a directory means "into it, under the object's own name".
            (if (file-directory-p chosen)
-               (expand-file-name name chosen)
+               (s3-manager--local-path name chosen)
              chosen)))
       ;; `aws s3 cp' overwrites without asking, so this is the only chance.
       (when (and (file-exists-p destination)
@@ -270,15 +270,14 @@ nothing to say which won."
 
 (defun s3-manager--download-jobs (entries directory)
   "Return one (DESTINATION ARGS DESCRIPTION) per entry in ENTRIES.
-Each lands under its own display name in DIRECTORY, which
-`s3-manager--check-download-leaves' has established stays inside it."
+Each lands under its own display name in DIRECTORY:
+`s3-manager--check-download-leaves' has refused any that would need the
+stand-in."
   (mapcar
    (lambda (entry)
      (let* ((key (s3-manager-entry-key entry))
-            (destination (expand-file-name
-                          (s3-manager--leaf-of
-                           (s3-manager-entry-display-name entry))
-                          directory)))
+            (destination (s3-manager--local-path
+                          (s3-manager-entry-display-name entry) directory)))
        (list destination
              (s3-manager--get-args (s3-manager--s3-uri key) destination)
              (format "downloading %s to %s"
@@ -338,24 +337,22 @@ Marks survive -- the objects are still there, as after `dired-do-copy'."
 (defun s3-manager-get ()
   "Download the marked objects, or the object at point when none are marked."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (s3-manager--download (s3-manager--marked-entries)))
 
 (defun s3-manager-get-recursive ()
   "Download every object under the prefix at point."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (let ((entry (s3-manager--entry-at-point)))
     (unless (eq (s3-manager-entry-type entry) 'directory)
       (user-error "%s"
                   (substitute-command-keys
                    "That is an object; use \\[s3-manager-get]")))
     (let* ((prefix (s3-manager-entry-key entry))
-           (leaf (directory-file-name (s3-manager-entry-display-name entry)))
-           (default (expand-file-name
-                     leaf (s3-manager--local-default-directory)))
+           (default (s3-manager--local-path
+                     (s3-manager-entry-display-name entry)
+                     (s3-manager--local-default-directory)))
            (destination (s3-manager--read-local-directory
                          (format "Download %s recursively to: " prefix)
                          default)))
@@ -415,19 +412,15 @@ own name and scatters the tree flat across the listing."
         (user-error "%s is not a regular file" source)))
     source))
 
-(defun s3-manager--after-upload (prefix key &optional recursive)
-  "Refresh after an upload of KEY into PREFIX.
-With RECURSIVE, cached listings at and beneath KEY go too.  PREFIX is
-what was recorded when the upload started, not the buffer's prefix now:
-a transfer outlives navigation."
-  (s3-manager--cache-invalidate (s3-manager--cache-key prefix))
-  (when recursive
-    (s3-manager--cache-purge s3-manager--profile
-                             (s3-manager--endpoint-for s3-manager--profile)
-                             s3-manager--bucket
-                             key))
-  (when (equal prefix s3-manager--prefix)
-    (s3-manager--reload nil key)))
+(defun s3-manager--after-upload (bucket keys)
+  "Refresh after uploading KEYS into BUCKET, whether or not they all landed.
+A key ending in \"/\" was a directory, so its whole subtree is re-read."
+  (dolist (key keys)
+    (when (string-suffix-p "/" key)
+      (s3-manager--refresh-subtree s3-manager--profile bucket key)))
+  (s3-manager--refresh-targets
+   s3-manager--profile
+   (mapcan (lambda (key) (s3-manager--key-targets bucket key)) keys)))
 
 (defun s3-manager--upload-args (source uri recursive &optional dry-run)
   "Return the `s3 cp' arguments uploading SOURCE to URI.
@@ -455,8 +448,8 @@ the symlink decision leans on it."
   "Return the gerund clause naming an upload of SOURCE to URI."
   (format "uploading %s to %s" (abbreviate-file-name source) uri))
 
-(defun s3-manager--upload-start (source uri key prefix &optional recursive done)
-  "Upload SOURCE to URI, refreshing PREFIX with point on KEY afterwards.
+(defun s3-manager--upload-start (source uri key &optional recursive done)
+  "Upload SOURCE to URI, whose key is KEY, then refresh what that changed.
 With RECURSIVE, SOURCE is a directory and its whole tree is sent.  DONE
 replaces the refresh for a batch that refreshes once at the end, and is
 called on failure too."
@@ -464,10 +457,11 @@ called on failure too."
   ;; and an unbounded prompt sit between the two.
   (unless (file-readable-p source)
     (user-error "%s is no longer readable" source))
-  (let ((finish (lambda (ok)
-                  (if done
-                      (funcall done ok)
-                    (s3-manager--after-upload prefix key recursive)))))
+  (let* ((bucket s3-manager--bucket)
+         (finish (lambda (ok)
+                   (if done
+                       (funcall done ok)
+                     (s3-manager--after-upload bucket (list key))))))
     (s3-manager--transfer
      (s3-manager--upload-args source uri recursive)
      (s3-manager--upload-description source uri)
@@ -571,13 +565,13 @@ sentinel and all three callers may prompt."
          (s3-manager--report-error err "head-object")
          (s3-manager--prompt-later origin on-unknown))))))
 
-(defun s3-manager--upload-probe (source uri key prefix)
+(defun s3-manager--upload-probe (source uri key)
   "Check whether KEY exists, then upload SOURCE to URI.
 `aws s3 cp' overwrites without a word, so `s3api head-object' is the
 only way to ask first.  The CLI's own `--no-overwrite' skips silently
 rather than asking, and is not available at the version required here."
   (message "S3: checking %s..." uri)
-  (let ((start (lambda () (s3-manager--upload-start source uri key prefix))))
+  (let ((start (lambda () (s3-manager--upload-start source uri key))))
     (s3-manager--head-object
      s3-manager--bucket key
      (lambda (response)
@@ -597,9 +591,7 @@ The destination is this listing's own prefix under the source's own
 name, wherever point is, and the prompts name the full target URI.  A
 directory goes recursively, after a typed confirmation."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "%s" (substitute-command-keys
-                      "Not an object listing; \\[s3-manager-open] a bucket first")))
+  (s3-manager--ensure-object-listing)
   (let* ((source (s3-manager--upload-source))
          (prefix s3-manager--prefix)
          (key (s3-manager--upload-key source prefix))
@@ -615,7 +607,7 @@ directory goes recursively, after a typed confirmation."
                            (if s3-manager-upload-follow-symlinks
                                " (following symlinks)" "")))
             (user-error "Upload aborted"))
-          (s3-manager--upload-start source uri key prefix t))
+          (s3-manager--upload-start source uri key t))
       ;; Ahead of the probe: the size is known locally, so someone who wants
       ;; the command should not wait for a `head-object' round trip and answer
       ;; an overwrite question about an upload they will not run.
@@ -623,7 +615,7 @@ directory goes recursively, after a typed confirmation."
              (s3-manager--upload-args source uri nil)
              (s3-manager--upload-description source uri)
              (or (file-attribute-size (file-attributes source)) 0))
-        (s3-manager--upload-probe source uri key prefix)))))
+        (s3-manager--upload-probe source uri key)))))
 
 (declare-function dired-get-marked-files "dired"
                   (&optional localp arg filter distinguish-one-marked error))
@@ -710,10 +702,9 @@ given, ends the question."
     (string-join
      (delq nil
            (list (when (> files 0)
-                   (format "%d file%s" files (if (= files 1) "" "s")))
+                   (s3-manager--count files "file"))
                  (when (> directories 0)
-                   (format "%d director%s" directories
-                           (if (= directories 1) "y" "ies")))))
+                   (s3-manager--count directories "directory" "directories"))))
      " and ")))
 
 (defun s3-manager--run-sequentially (items start finish)
@@ -736,20 +727,14 @@ buffers, and one listing can hand this hundreds of marked objects."
                          (funcall step (cdr remaining)))))))
     (funcall step items)))
 
-(defun s3-manager--batch-summary (verb noun total failed)
-  "Say how a batch of TOTAL ended, FAILED of them having not run.
-VERB is the past tense naming what happened; NOUN names one item.  A
-batch is not atomic, so failures are counted apart from the total and
-the report buffer holding them is named."
-  (if (zerop failed)
-      (message "S3: %s %d %s%s" verb total noun (if (= total 1) "" "s"))
-    (message "S3: %s %d, %d failed -- see %s"
-             verb (- total failed) failed s3-manager--error-buffer)))
-
 (defun s3-manager--upload-batch (sources prefix)
   "Upload SOURCES into PREFIX one at a time, refreshing when the last lands."
   (let ((total (length sources))
-        (directories (seq-filter #'file-directory-p sources)))
+        (bucket s3-manager--bucket)
+        ;; Now, while each source can still be told from a directory.
+        (keys (mapcar (lambda (source)
+                        (s3-manager--upload-key source prefix))
+                      sources)))
     (s3-manager--run-sequentially
      sources
      (lambda (source done)
@@ -765,16 +750,9 @@ the report buffer holding them is named."
                                          "No longer readable")
                 "upload")
                (funcall done nil))
-           (s3-manager--upload-start source uri key prefix recursive done))))
+           (s3-manager--upload-start source uri key recursive done))))
      (lambda (failed)
-       (s3-manager--after-upload prefix nil)
-       ;; Each uploaded directory created keys beneath its own prefix.
-       (dolist (directory directories)
-         (s3-manager--cache-purge
-          s3-manager--profile
-          (s3-manager--endpoint-for s3-manager--profile)
-          s3-manager--bucket
-          (s3-manager--upload-key directory prefix)))
+       (s3-manager--after-upload bucket keys)
        (s3-manager--batch-summary "uploaded" "file" total failed)))))
 
 ;;;###autoload
@@ -802,8 +780,8 @@ file is not."
                              (s3-manager--upload-key source prefix))
                            (seq-remove #'file-directory-p sources)))
              (origin (current-buffer)))
-        (message "S3: checking %d destination%s..."
-                 (length keys) (if (= (length keys) 1) "" "s"))
+        (message "S3: checking %s..."
+                 (s3-manager--count (length keys) "destination"))
         (s3-manager--probe-each
          s3-manager--bucket keys nil nil
          (lambda (existing unchecked)
@@ -842,8 +820,7 @@ Symbolic links resolve exactly as the upload itself would resolve them.
 No overwrite check: `--dryrun' reports what would be sent, not what
 would be replaced, and pretending otherwise needs a probe per file."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (let* ((source (s3-manager--upload-source))
          (recursive (file-directory-p source))
          (key (s3-manager--upload-key source s3-manager--prefix))

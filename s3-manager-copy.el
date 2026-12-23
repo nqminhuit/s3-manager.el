@@ -98,46 +98,71 @@ URIs as typed, so one dropped slash walks past its own guard."
       typed
     (concat typed "/")))
 
+;;;; Destinations
+
+(defun s3-manager--copy-key (typed leaf directory)
+  "Return the destination key for TYPED, an S3 destination the user gave.
+LEAF is the source's own last segment, DIRECTORY non-nil when the source
+is a prefix rather than an object.
+
+TYPED is honoured -- what the prompt showed is what happens -- bar two
+normalisations neither of which can change a key that was meant: an
+object aimed at a prefix goes into it under LEAF, and a prefix
+destination always gains a trailing slash.  That slash is load-bearing
+for `--recursive' and for `s3 mv' own self-copy guard, which compares
+the two URIs as typed; both measured in spec section 11.10."
+  (cond
+   (directory (s3-manager--as-prefix typed))
+   ((or (string-empty-p typed) (string-suffix-p "/" typed))
+    (concat typed leaf))
+   (t typed)))
+
+(defun s3-manager--key-into (prefix leaf)
+  "Return the key placing LEAF inside PREFIX.
+The rule for \"copy this into that\", shared by `C' and by the
+destination `c' offers for editing so the two cannot disagree.
+`s3-manager--copy-key' deliberately does not do it: a rename means the
+key as typed."
+  (concat prefix leaf))
+
+(defun s3-manager--plain-bucket-p (bucket)
+  "Return non-nil when BUCKET is a plain bucket name.
+An access point ARN or alias can resolve to the same bucket under
+another name, which no string comparison can see -- and the CLI warns
+that an `s3 mv' between two such names can delete the object.  Refusing
+them costs no API call."
+  (and (not (string-empty-p bucket))
+       (not (string-search ":" bucket))
+       (not (string-suffix-p "-s3alias" bucket))
+       (not (string-suffix-p "--op-s3" bucket))))
+
+(defun s3-manager--check-destination (source-bucket source-key bucket key
+                                                    directory)
+  "Signal unless KEY in BUCKET is a sane destination for SOURCE-KEY.
+SOURCE-BUCKET holds the source; DIRECTORY is non-nil for a recursive
+operation.  KEY has already been through `s3-manager--copy-key', which
+is what makes the comparison meaningful.
+
+Ours rather than the CLI's: `s3 cp' onto its own source exits 0 having
+done nothing, and `s3 mv' catches only some spellings of it."
+  (unless (s3-manager--plain-bucket-p bucket)
+    (user-error "Refusing an access point or ARN as a destination: %s" bucket))
+  (when (equal bucket source-bucket)
+    (when (equal key source-key)
+      (user-error "Source and destination are the same: %s"
+                  (s3-manager--uri bucket key)))
+    ;; Only prefixes can overlap; two object keys either match or do not.
+    (when directory
+      (when (string-prefix-p source-key key)
+        (user-error "Destination %s is inside the source %s"
+                    (s3-manager--uri bucket key)
+                    (s3-manager--uri source-bucket source-key)))
+      (when (string-prefix-p key source-key)
+        (user-error "Source %s is inside the destination %s"
+                    (s3-manager--uri source-bucket source-key)
+                    (s3-manager--uri bucket key))))))
+
 ;;;; Refreshing both ends
-
-(defun s3-manager--ancestor-steps (key)
-  "Return (PREFIX . CHILD) from KEY's own parent up to the bucket root.
-CHILD is what appears in, or vanishes from, PREFIX at that level.
-
-Every level, not just the immediate parent: S3 has no directories, so
-writing a/b/c.txt brings `c.txt' into a/b/, `b/' into a/ and `a/' into
-the bucket root.  Caught live -- a copy into backup/src/ left the
-listing above backup/ showing no `backup/' at all."
-  (let ((child key) (steps nil) (done nil))
-    (while (not done)
-      (let ((prefix (s3-manager--parent-prefix child)))
-        (push (cons prefix child) steps)
-        (setq done (string-empty-p prefix)
-              child prefix)))
-    (nreverse steps)))
-
-(defun s3-manager--refresh-listing (profile bucket prefix key)
-  "Re-read any listing of PREFIX in BUCKET under PROFILE, point on KEY.
-Does nothing when none is on screen: the cache entry has already gone,
-so the next visit re-reads."
-  (s3-manager--do-listings profile bucket prefix
-                           (lambda () (s3-manager--reload nil key))))
-
-(defun s3-manager--forget-mark (profile bucket prefix key)
-  "Drop KEY's mark in any listing of PREFIX in BUCKET under PROFILE.
-Either kind: the general mark as well as the deletion flag.
-
-A moved object is gone but its mark is keyed by name and outlives it, so
-something later created at the old key would inherit a mark the user
-never set -- one `x' would act on."
-  (s3-manager--do-listings
-   profile bucket prefix
-   (lambda ()
-     (when s3-manager--marks (remhash key s3-manager--marks))
-     ;; The count in the header names what a command would act on, so it has
-     ;; to follow a mark dropped on the object's behalf, not only one the
-     ;; user removed.
-     (s3-manager--update-header-line))))
 
 (defun s3-manager--copy-targets (job)
   "Return the (BUCKET PREFIX CHILD) triples JOB changed, destination first.
@@ -148,54 +173,25 @@ listing, puts point on what arrived rather than what left --
 
 Separate from the refreshing so a batch can union what its jobs touched
 and re-read each listing once."
-  (let ((targets nil))
-    (dolist (step (s3-manager--ancestor-steps (s3-manager-job-key job)))
-      (push (list (s3-manager-job-bucket job) (car step) (cdr step)) targets))
-    (when (s3-manager-job-move job)
-      (dolist (step (s3-manager--ancestor-steps
-                     (s3-manager-job-source-key job)))
-        (push (list (s3-manager-job-source-bucket job) (car step) (cdr step))
-              targets)))
-    (nreverse targets)))
-
-(defun s3-manager--refresh-targets (profile targets)
-  "Drop and re-read PROFILE's TARGETS, each listing at most once.
-Caches go first and reloads second, or a reload would re-cache a listing
-that is about to be dropped."
-  (let ((seen nil))
-    (dolist (target targets)
-      (let ((where (cons (nth 0 target) (nth 1 target))))
-        (unless (member where seen)
-          (push where seen)
-          (s3-manager--cache-invalidate
-           (s3-manager--cache-key-for profile (nth 0 target) (nth 1 target)))
-          (s3-manager--refresh-listing profile (nth 0 target) (nth 1 target)
-                                       (nth 2 target)))))))
+  (append (s3-manager--key-targets (s3-manager-job-bucket job)
+                                   (s3-manager-job-key job))
+          (when (s3-manager-job-move job)
+            (s3-manager--key-targets (s3-manager-job-source-bucket job)
+                                     (s3-manager-job-source-key job)))))
 
 (defun s3-manager--purge-subtrees (job)
-  "Drop cached listings beneath JOB's ends.
+  "Drop and re-read listings at and beneath JOB's ends.
 Only a recursive job has any.  A move empties the source subtree as well
 as filling the destination's."
   (when (s3-manager-job-recursive job)
-    (let* ((profile (s3-manager-job-profile job))
-           (endpoint (s3-manager--endpoint-for profile)))
-      (s3-manager--cache-purge profile endpoint
-                               (s3-manager-job-bucket job)
-                               (s3-manager-job-key job))
+    (let ((profile (s3-manager-job-profile job)))
+      (s3-manager--refresh-subtree profile
+                                   (s3-manager-job-bucket job)
+                                   (s3-manager-job-key job))
       (when (s3-manager-job-move job)
-        (s3-manager--cache-purge profile endpoint
-                                 (s3-manager-job-source-bucket job)
-                                 (s3-manager-job-source-key job))))))
-
-(defun s3-manager--forget-source-mark (job)
-  "Drop the mark on JOB's source when the source is gone.
-Only a move takes it away; after a copy the mark still names something."
-  (when (s3-manager-job-move job)
-    (s3-manager--forget-mark (s3-manager-job-profile job)
-                             (s3-manager-job-source-bucket job)
-                             (s3-manager--parent-prefix
-                              (s3-manager-job-source-key job))
-                             (s3-manager-job-source-key job))))
+        (s3-manager--refresh-subtree profile
+                                     (s3-manager-job-source-bucket job)
+                                     (s3-manager-job-source-key job))))))
 
 (defun s3-manager--after-copy (job)
   "Refresh both of JOB's ends, whether it succeeded or failed part-way.
@@ -208,16 +204,20 @@ changed either way."
 Not `s3-manager--after-copy' per job: that invalidates then reloads, so
 ten objects into one prefix would be ten real re-fetches and each reload
 would re-cache what the next invalidation drops."
-  ;; Every job, failures included.  A move that stopped part-way leaves its
-  ;; source in place and loses its mark anyway; the refresh that follows shows
-  ;; what is really there.  Forgetting only the ones that landed would need
-  ;; `s3-manager--run-sequentially' to report which those were.
-  (dolist (job jobs)
-    (s3-manager--purge-subtrees job)
-    (s3-manager--forget-source-mark job))
-  (when jobs
+  (when-let* ((job (car jobs)))
+    (mapc #'s3-manager--purge-subtrees jobs)
+    ;; Every source, failures included.  A move that stopped part-way leaves
+    ;; its source in place and loses its mark anyway; the refresh shows what is
+    ;; really there.  Only a move takes a source away, and a batch's sources
+    ;; all come from one listing.
+    (when (s3-manager-job-move job)
+      (s3-manager--forget-marks
+       (s3-manager-job-profile job)
+       (s3-manager-job-source-bucket job)
+       (s3-manager--parent-prefix (s3-manager-job-source-key job))
+       (mapcar #'s3-manager-job-source-key jobs)))
     (s3-manager--refresh-targets
-     (s3-manager-job-profile (car jobs))
+     (s3-manager-job-profile job)
      (mapcan #'s3-manager--copy-targets jobs))))
 
 ;;;; Running
@@ -282,7 +282,8 @@ offer, probe, confirm, run."
            (seq-reduce (lambda (sum job)
                          (+ sum (or (s3-manager-job-size job) 0)))
                        jobs 0))
-      (message "S3: checking %d destination%s..." total (if (= total 1) "" "s"))
+      (message "S3: checking %s..."
+               (s3-manager--count total "destination"))
       (s3-manager--probe-each
        (s3-manager-job-bucket (car jobs)) (mapcar #'s3-manager-job-key jobs)
        nil nil
@@ -460,8 +461,7 @@ since the edit is a segment changed in the middle."
 
 (defun s3-manager--copy-command (move)
   "Copy the marked objects, or the entry at point, or with MOVE, move them."
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (let ((entries (s3-manager--marked-entries)))
     (if (cdr entries)
         (s3-manager--copy-many entries move)
@@ -556,8 +556,7 @@ the entry at point when none are marked -- recursively for a prefix.
 The mirror of `s3-manager-dired-do-copy', so `C' means the same thing
 wherever it is pressed."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (if-let* ((target (s3-manager--copy-target)))
       (s3-manager--copy-into target)
     (let ((entries (s3-manager--marked-entries)))
@@ -578,8 +577,7 @@ guards run first, so a self-move is refused here too.
 No overwrite check: `--dryrun' reports what would be sent, not what
 would be replaced -- the caveat `s3-manager-upload-dry-run' carries."
   (interactive "P")
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (let ((entry (s3-manager--entry-at-point)))
     (unless (s3-manager-entry-p entry)
       (user-error "Buckets cannot be copied"))

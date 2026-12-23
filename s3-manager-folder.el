@@ -19,7 +19,6 @@
 (require 's3-manager-process)
 (require 's3-manager-ui)
 (require 's3-manager-transfer)
-(require 's3-manager-copy)
 
 (defun s3-manager--directory-key (name prefix)
   "Return the folder key for relative NAME under PREFIX.
@@ -27,17 +26,15 @@ Reject empty path components, absolute paths and dot components rather
 than silently changing the name the user entered."
   (let ((path (string-remove-suffix "/" name)))
     (when (or (string-empty-p (string-trim path))
-              (seq-some (lambda (part) (member part '("" "." "..")))
+              (seq-some (lambda (part)
+                          (member part s3-manager--unsafe-leaf-names))
                         (split-string path "/" nil)))
       (user-error "Enter a relative folder path with nonempty components"))
     (concat prefix path "/")))
 
 (defun s3-manager--after-create-directory (profile bucket key)
   "Refresh the listings affected by creating KEY in BUCKET under PROFILE."
-  (s3-manager--refresh-targets
-   profile
-   (mapcar (lambda (step) (list bucket (car step) (cdr step)))
-           (s3-manager--ancestor-steps key))))
+  (s3-manager--refresh-targets profile (s3-manager--key-targets bucket key)))
 
 (defun s3-manager-create-directory ()
   "Create a folder under the prefix being shown.
@@ -45,9 +42,7 @@ Read a relative path, allowing nested folders such as photos/2026.
 Store an empty object whose key ends in a slash.  An existing object at
 that key is left intact.  No local directory or temporary file is needed."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "%s" (substitute-command-keys
-                      "Not an object listing; \\[s3-manager-open] a bucket first")))
+  (s3-manager--ensure-object-listing)
   (let* ((profile s3-manager--profile)
          (bucket s3-manager--bucket)
          (prefix s3-manager--prefix)
