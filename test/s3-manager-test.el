@@ -6981,7 +6981,7 @@ The sweep on `kill-emacs-hook' is the only thing left to recover it."
             (should (equal (buffer-string) "hello from s3\n"))
             (should (equal (buffer-name) "a.txt"))
             (should (string-match-p "s3://media/a\\.txt" header-line-format))
-            (should s3-manager--view-file)))
+            (should s3-manager--view-directory)))
       (when (buffer-live-p view-buffer) (kill-buffer view-buffer))
       (delete-file argv-file))))
 
@@ -7069,6 +7069,32 @@ regression it exists to catch."
     (kill-buffer buffer)
     (should-not (file-exists-p path))
     (should-not (file-directory-p directory))))
+
+(ert-deftest s3-manager-test-view-deletes-only-directories-it-created ()
+  "A path that escaped its view directory must not take its parent with it."
+  (s3-manager-test--with-view-root root
+    (let* ((victim (file-name-as-directory (expand-file-name "victim" root)))
+           (file (expand-file-name "a.txt" victim))
+           (buffer nil)
+           (created nil))
+      (make-directory victim)
+      (write-region "not ours\n" nil file nil 'silent)
+      (cl-letf (((symbol-function 's3-manager--local-path)
+                 (lambda (_name directory) (setq created directory) file))
+                ((symbol-function 'pop-to-buffer-same-window)
+                 (lambda (b &rest _) (setq buffer b))))
+        (s3-manager--view-destination
+         (s3-manager-entry--create :type 'object :key "~" :display-name "~"))
+        ;; What a failed transfer does.
+        (s3-manager--view-discard (file-name-directory file))
+        (should (file-exists-p file))
+        (s3-manager--display-view file "s3://media/~")
+        (kill-buffer buffer))
+      (should (file-exists-p file))
+      ;; The directory that was created is still known, so it is swept at exit.
+      (should (file-directory-p created))
+      (s3-manager--view-discard-all)
+      (should-not (file-directory-p created)))))
 
 (ert-deftest s3-manager-test-ret-on-an-object-views-it ()
   "RET dispatches to viewing rather than reporting it unimplemented."
