@@ -30,7 +30,7 @@
   "Most keys `delete-objects' accepts in one call.")
 
 (defconst s3-manager--delete-payload-limit 100000
-  "Most bytes of `--delete' payload in one `delete-objects' call.
+  "Most bytes of JSON argument in one `delete-objects' call.
 Linux refuses a single argument over 131072 bytes.")
 
 (defun s3-manager--after-delete (profile bucket keys)
@@ -39,21 +39,19 @@ Linux refuses a single argument over 131072 bytes.")
    profile
    (mapcan (lambda (key) (s3-manager--key-targets bucket key)) keys)))
 
-(defun s3-manager--delete-payload (keys)
-  "Return the --delete argument deleting KEYS.
-`json-serialize' escapes the quotes and newlines a key may legally
-contain.  The result is one argv element, never shell input."
-  (json-serialize
-   (list (cons 'Objects
-               (vconcat (mapcar (lambda (key) (list (cons 'Key key)))
-                                keys))))))
+(defun s3-manager--delete-parameters (bucket keys)
+  "Return the `delete-objects' parameters deleting KEYS from BUCKET."
+  `((Bucket . ,bucket)
+    (Delete . ((Objects . ,(vconcat (mapcar (lambda (key) `((Key . ,key)))
+                                            keys)))))))
 
-(defun s3-manager--delete-batches (keys)
-  "Split KEYS, in order, into lists that each fit one `delete-objects' call."
-  (let ((empty (string-bytes (s3-manager--delete-payload nil)))
+(defun s3-manager--delete-batches (bucket keys)
+  "Split KEYS, in order, into lists that each fit one call deleting from BUCKET."
+  (let ((empty (string-bytes
+                (s3-manager--json (s3-manager--delete-parameters bucket nil))))
         (batches nil) (batch nil) (count 0) (bytes 0))
     (dolist (key keys)
-      (let ((size (string-bytes (json-serialize (list (cons 'Key key))))))
+      (let ((size (string-bytes (s3-manager--json `((Key . ,key))))))
         ;; The 1 is the comma joining this object to the previous one.
         (when (and batch
                    (or (= count s3-manager--delete-batch-size)
@@ -69,22 +67,15 @@ contain.  The result is one argv element, never shell input."
 (defun s3-manager--delete-args (bucket keys)
   "Return the `delete-objects' arguments deleting KEYS from BUCKET."
   (s3-manager--s3api-args "delete-objects"
-                          "--bucket" bucket
-                          "--delete" (s3-manager--delete-payload keys)))
+                          (s3-manager--delete-parameters bucket keys)))
 
 (defun s3-manager--delete-command (profile bucket keys)
   "Return the command lines deleting KEYS from BUCKET under PROFILE, to paste."
   (mapconcat
    (lambda (batch)
      (s3-manager--command-string
-      (mapcar (lambda (arg)
-                ;; `json-serialize' may return UTF-8 bytes, unreadable as is.
-                (if (multibyte-string-p arg)
-                    arg
-                  (decode-coding-string arg 'utf-8)))
-              (s3-manager--full-argv profile
-                                     (s3-manager--delete-args bucket batch)))))
-   (s3-manager--delete-batches keys)
+      (s3-manager--full-argv profile (s3-manager--delete-args bucket batch))))
+   (s3-manager--delete-batches bucket keys)
    "\n"))
 
 (defun s3-manager--delete-report-errors (profile bucket errors)
@@ -172,7 +163,8 @@ A failed request stops the run: its chunk and the rest stay undeleted."
       (user-error "Deletion aborted"))
     (message "S3: deleting %s..." (s3-manager--count count "object"))
     (s3-manager--delete-chunks s3-manager--profile s3-manager--bucket keys
-                               (s3-manager--delete-batches keys) nil nil)))
+                               (s3-manager--delete-batches s3-manager--bucket keys)
+                               nil nil)))
 
 (defun s3-manager--delete-object (key)
   "Delete the single object KEY, after confirmation."
@@ -184,7 +176,7 @@ A failed request stops the run: its chunk and the rest stay undeleted."
                    (s3-manager--forget-marks
                     profile bucket (s3-manager--parent-prefix key) (list key)))))
     (s3-manager--aws-async
-     (s3-manager--s3api-args "delete-object" "--bucket" bucket "--key" key)
+     (s3-manager--s3api-args "delete-object" `((Bucket . ,bucket) (Key . ,key)))
      :profile profile
      :buffer (current-buffer)
      :name "s3-delete-object"

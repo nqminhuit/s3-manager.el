@@ -25,7 +25,7 @@ never read, parsed, stored or logged.
 
 ## Requirements
 
-Emacs 29.1+ with native JSON, and **AWS CLI 2.13.0+** — the first release that
+Emacs 29.1+ with native JSON (the package refuses to load without it), and **AWS CLI 2.13.0+** — the first release that
 honours `endpoint_url` in `~/.aws/config`. Older versions ignore it silently
 and send everything to `amazonaws.com`; the package warns if it finds one.
 
@@ -132,6 +132,10 @@ flag.
 Marks are dropped when you change prefix, and the header line counts them so
 that a mark scrolled off screen is not invisible state.
 
+### Choosing a profile
+
+The profile prompt defaults to the last profile you chose, or to `default` if there is one; an empty answer with no default is refused. The list is cached for the session: `M-x s3-manager-forget-profiles` re-reads it.
+
 ### Creating folders
 
 Press `M-+` (`M-x s3-manager-create-directory`) in a bucket to create a
@@ -148,7 +152,9 @@ server-side — the bytes never reach your machine. The destination is offered
 for editing, and what the prompt shows is what happens. A prefix goes
 recursively after a typed `yes` — only ever the one at point, since a prefix
 cannot be marked — and `M-x s3-manager-copy-dry-run` (with `C-u`, for a move)
-lists exactly what would happen first.
+lists what would happen first, except folder markers.
+
+`aws s3` skips folder markers (the empty objects ending in `/`) in a recursive copy or move, so after it succeeds they are copied one by one, and for a move removed from the source. Success is reported only once that is done.
 
 Refused before anything runs: a destination equal to its source, two
 overlapping prefixes, an access point ARN or alias, and a listing on another

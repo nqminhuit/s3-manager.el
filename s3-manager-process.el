@@ -93,6 +93,11 @@ Presence only: `aws --version' costs 0.55s of Python startup, so
      "S3 Manager: AWS CLI not found (%s).  Install AWS CLI v2, or set `s3-manager-aws-program'"
      s3-manager-aws-program)))
 
+(defun s3-manager--probe-buffer ()
+  "Return the internal buffer the CLI probes run in."
+  ;; Not the caller's: killing it would drop the answer.
+  (get-buffer-create " *s3-manager-probe*" t))
+
 (defun s3-manager--check-version ()
   "Confirm the AWS CLI version in the background, warning if it is too old.
 Runs at most once per session for a given `s3-manager-aws-program'."
@@ -102,6 +107,7 @@ Runs at most once per session for a given `s3-manager-aws-program'."
      '("--version")
      :parse nil
      :name "s3-version"
+     :buffer (s3-manager--probe-buffer)
      :on-success
      (lambda (output)
        (when (string-match "aws-cli/\\([0-9]+\\(?:\\.[0-9]+\\)*\\)"
@@ -151,9 +157,22 @@ Never executed, but quoted anyway: it appears in
 into a shell to reproduce the failure."
   (s3-manager--redact (s3-manager--quote-argv argv)))
 
-(defun s3-manager--s3api-args (operation &rest args)
-  "Return the arguments calling `s3api' OPERATION with ARGS, for JSON output."
-  (append (list "s3api" operation) args (list "--output" "json")))
+(defun s3-manager--json (object)
+  "Return OBJECT as JSON in a string of characters."
+  (let ((json (json-serialize object)))
+    ;; Some Emacs versions return UTF-8 bytes, unreadable in a report.
+    (if (multibyte-string-p json) json (decode-coding-string json 'utf-8))))
+
+(defun s3-manager--s3api-args (operation parameters &rest flags)
+  "Return the arguments calling `s3api' OPERATION, for JSON output.
+PARAMETERS is an alist in the API's own names, or nil; FLAGS follow it."
+  ;; As options, a value starting \"-\" is rejected and one starting \"file://\"
+  ;; is replaced by that file's contents; inside the JSON both are literal.
+  (append (list "s3api" operation)
+          (when parameters
+            (list "--cli-input-json" (s3-manager--json parameters)))
+          flags
+          (list "--output" "json")))
 
 
 ;;;; Output parsing
@@ -559,7 +578,14 @@ subprocess and produce one prompt.")
        0 nil
        (lambda ()
          (dolist (callback waiting)
-           (funcall callback profiles)))))))
+           (s3-manager--safe-funcall
+            (lambda (found)
+              ;; Declining the prompt is not a bug to record.
+              (condition-case declined
+                  (funcall callback found)
+                (user-error
+                 (message "S3: %s" (error-message-string declined)))))
+            profiles "profiles")))))))
 
 (defun s3-manager--with-profiles (callback)
   "Call CALLBACK with the list of AWS profile names.
@@ -570,37 +596,52 @@ has answered -- never from the sentinel, so it is safe to prompt."
    (s3-manager--profiles-waiting (push callback s3-manager--profiles-waiting))
    (t
     (setq s3-manager--profiles-waiting (list callback))
-    (s3-manager--aws-async
-     '("configure" "list-profiles")
-     :parse nil
-     :name "s3-profiles"
-     :on-success (lambda (output)
-                   (s3-manager--profiles-resolved
-                    (split-string (or output "") "\n" t) nil))
-     :on-error (lambda (err) (s3-manager--profiles-resolved nil err))))))
+    (message "S3: reading AWS profiles...")
+    (let ((started nil))
+      (unwind-protect
+          (progn
+            (s3-manager--aws-async
+             '("configure" "list-profiles")
+             :parse nil
+             :name "s3-profiles"
+             :buffer (s3-manager--probe-buffer)
+             :on-success (lambda (output)
+                           (s3-manager--profiles-resolved
+                            (split-string (or output "") "\n" t) nil))
+             :on-error (lambda (err) (s3-manager--profiles-resolved nil err)))
+            (setq started t))
+        (unless started (setq s3-manager--profiles-waiting nil)))))))
 
 (defun s3-manager-read-profile (callback)
   "Prompt for an AWS profile and call CALLBACK with the chosen name.
 Reports and does nothing when none are configured.  The default is the
-last profile chosen, so repeat use is one RET.  The prompt names
+last profile chosen, else \"default\".  The prompt names
 `s3-manager-forget-profiles', since the list is cached for the session."
   (s3-manager--with-profiles
    (lambda (profiles)
      (if (null profiles)
          (message
           "S3: no AWS profiles found.  Run `aws configure' to create one")
-       (funcall
-        callback
-        (completing-read
-         "S3 profile (missing one? M-x s3-manager-forget-profiles): "
-         profiles nil t nil 's3-manager--profile-history
-         (car s3-manager--profile-history)))))))
+       (let* ((last (car s3-manager--profile-history))
+              (default (cond ((member last profiles) last)
+                             ((member "default" profiles) "default")))
+              (chosen
+               (completing-read
+                (format-prompt
+                 "S3 profile (missing one? M-x s3-manager-forget-profiles)"
+                 default)
+                profiles nil t nil 's3-manager--profile-history default)))
+         (when (string-empty-p chosen)
+           (user-error "No profile chosen"))
+         (funcall callback chosen))))))
 
 ;;;###autoload
 (defun s3-manager-forget-profiles ()
   "Discard the cached AWS profile list so it is read again."
   (interactive)
-  (setq s3-manager--profiles nil)
+  (setq s3-manager--profiles nil
+        ;; A way out should a discovery never answer.
+        s3-manager--profiles-waiting nil)
   (message "S3: profile list will be re-read"))
 
 ;;;###autoload

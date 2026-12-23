@@ -518,8 +518,10 @@ Note the key is `NextToken` — the CLI's own synthesized cursor. It is **not**
 raw S3 API, not the CLI's own paging:
 
 ```
---no-paginate --max-keys N [--continuation-token TOKEN]
+--cli-input-json '{…,"MaxKeys":N,"ContinuationToken":TOKEN}' --no-paginate
 ```
+
+The token is present only when resuming. The `--max-keys` and `--continuation-token` options measured below set these same two parameters.
 
 `--max-keys` is S3's own `MaxKeys`, which counts **objects and prefixes
 together**, and `NextContinuationToken` resumes losslessly.
@@ -689,6 +691,8 @@ Newline-separated profile names on stdout, exit 0. (Verified.) The result is
 cached in `s3-manager--profiles` for the session; `s3-manager-switch-profile`
 with a prefix argument re-reads it.
 
+Discovery, like the version probe, runs in an internal buffer (` *s3-manager-probe*`), so killing the buffer it was started from cannot drop the answer. It announces itself with `S3: reading AWS profiles...`. A probe that fails to start leaves nothing waiting, and `s3-manager-forget-profiles` clears the waiting callbacks as a way out. One failing callback does not stop the others.
+
 If the command exits non-zero, or returns nothing, report:
 
 ```
@@ -698,14 +702,13 @@ S3 Manager: no AWS profiles found. Run `aws configure' first.
 ### 7.2 Selection
 
 ```elisp
-(completing-read "S3 profile (missing one? M-x s3-manager-forget-profiles): "
-                 profiles nil t nil
-                 's3-manager--profile-history
-                 (car s3-manager--profile-history))
+(completing-read
+ (format-prompt "S3 profile (missing one? M-x s3-manager-forget-profiles)"
+                default)
+ profiles nil t nil 's3-manager--profile-history default)
 ```
 
-A history variable is used so that repeat invocations default sensibly, and the
-most recent choice is the default, so re-selecting is a single `RET`.
+The default is the last profile chosen if it still exists, else `default` if there is one, else none, and the prompt shows it, so re-selecting is a single `RET`. An empty answer signals `user-error` "No profile chosen".
 
 The prompt names `s3-manager-forget-profiles` because the list is cached for
 the session: a profile added to `~/.aws/config` after the first discovery is
@@ -1291,6 +1294,8 @@ interactive input forever.
 `--output json` is added only for `s3api` commands; the `s3` commands do not
 emit JSON.
 
+Every `s3api` parameter goes in one `--cli-input-json` argument, in the API's own names, built by `s3-manager--s3api-args`. As options, a value starting with `-` is rejected (`expected one argument`) and one starting with `file://` is replaced by that file's contents and sent to the endpoint; inside the JSON both are literal, as are accents and newlines.
+
 ### 11.2 List buckets
 
 ```
@@ -1306,16 +1311,12 @@ object is ignored.
 ```
 aws --profile P [--endpoint-url U] --no-cli-pager \
     s3api list-objects-v2 \
-    --bucket BUCKET \
-    --prefix PREFIX \
-    --delimiter / \
-    --max-items 1000 \
-    --page-size 1000 \
-    [--starting-token TOKEN] \
+    --cli-input-json '{"Bucket":"BUCKET","Prefix":"PREFIX","Delimiter":"/","MaxKeys":1000,"ContinuationToken":"TOKEN"}' \
+    --no-paginate \
     --output json
 ```
 
-`--prefix` is omitted entirely when the prefix is `""`.
+`Prefix` is omitted entirely when the prefix is `""`, and `ContinuationToken` on the first page.
 
 **Never pass `--encoding-type`.** The CLI sets `EncodingType=url` internally and
 URL-decodes `Key` and `Prefix` on the way out — but *only* when it set the flag
@@ -1475,7 +1476,7 @@ neither directory path had it.
 
 ```
 aws --profile P [--endpoint-url U] --no-cli-pager \
-    s3api delete-object --bucket BUCKET --key KEY --output json
+    s3api delete-object --cli-input-json '{"Bucket":"BUCKET","Key":"KEY"}' --output json
 ```
 
 Confirmation: `y-or-n-p` with the full `s3://bucket/key`.
@@ -1484,12 +1485,12 @@ Confirmation: `y-or-n-p` with the full `s3://bucket/key`.
 
 ```
 aws --profile P [--endpoint-url U] --no-cli-pager \
-    s3api delete-objects --bucket BUCKET \
-    --delete '{"Objects":[{"Key":"a"},{"Key":"b"}],"Quiet":false}' \
+    s3api delete-objects \
+    --cli-input-json '{"Bucket":"BUCKET","Delete":{"Objects":[{"Key":"a"},{"Key":"b"}]}}' \
     --output json
 ```
 
-`delete-objects` removes up to **1000 keys per call**, and Linux refuses a single argument over 131072 bytes, so `s3-manager--delete-batches` chunks the keys by both: at most 1000 keys and at most `s3-manager--delete-payload-limit` (100000) bytes of `--delete` payload, in order, never an empty chunk. The JSON argument is built with `json-serialize` and passed as a
+`delete-objects` removes up to **1000 keys per call**, and Linux refuses a single argument over 131072 bytes, so `s3-manager--delete-batches` chunks the keys by both: at most 1000 keys and at most `s3-manager--delete-payload-limit` (100000) bytes of JSON argument, in order, never an empty chunk. The JSON argument is built with `json-serialize` and passed as a
 single argv element — no shell, so no quoting concerns even for keys containing
 quotes, spaces, or newlines.
 
@@ -1555,7 +1556,7 @@ The copy takes over the selected window only if that window still shows the list
 aws s3 cp /abs/local/file s3://BUCKET/PREFIX/name --progress-frequency 1
 aws s3 cp /abs/local/dir/ s3://BUCKET/PREFIX/dir/ --recursive --progress-frequency 1
 aws s3 cp … --dryrun                                    (preview; transfers nothing)
-aws s3api head-object --bucket BUCKET --key PREFIX/name  (existence probe)
+aws s3api head-object --cli-input-json '{"Bucket":"BUCKET","Key":"PREFIX/name"}'  (existence probe)
 ```
 
 `P` uploads into the listing's own prefix under the source's leaf name,
@@ -1676,8 +1677,19 @@ window.
 aws s3 cp s3://B/key  s3://B2/key2  --progress-frequency 1
 aws s3 mv s3://B/pre/ s3://B2/pre2/ --recursive --progress-frequency 1
 aws s3 cp … --dryrun                                  (preview; writes nothing)
-aws s3api head-object --bucket B2 --key key2           (existence probe)
+aws s3api head-object --cli-input-json '{"Bucket":"B2","Key":"key2"}'  (existence probe)
 ```
+
+**Folder markers are carried over separately.** `aws s3 cp --recursive` and `mv --recursive` skip zero-byte keys ending in `/` and still exit 0, so on their own a rename leaves the markers behind and an empty folder is not renamed at all. After the main transfer of a recursive job succeeds:
+
+```
+aws s3api list-objects-v2 --cli-input-json '{"Bucket":"B","Prefix":"pre/"}' \
+    --query 'Contents[?Size==`0` && ends_with(Key, `/`)].Key' --output json
+aws s3api put-object --cli-input-json '{"Bucket":"B2","Key":"pre2/sub/"}' --output json
+aws s3api delete-object --cli-input-json '{"Bucket":"B","Key":"pre/sub/"}' --output json   (move only)
+```
+
+The listing omits `--no-paginate`, so the CLI follows every page, and answers `null` when there is no marker. Each marker is put as an empty object with the source prefix replaced by the destination's; a move deletes the source marker only once that succeeded. A folder's own marker copied to the bucket root would have an empty key, so it is not put, though a move still deletes it. Success is announced only after the markers; any failure fails the job, and the message says how many could not be copied or moved. If the main transfer fails the markers are left alone. `s3-manager-copy-dry-run` does not list folder markers.
 
 Server-side: the bytes never reach this machine, which is why this is not
 spelled as a download followed by an upload.

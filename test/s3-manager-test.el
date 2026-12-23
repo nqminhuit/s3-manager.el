@@ -75,6 +75,12 @@ satisfied before the process has run at all."
    (lambda () (>= (length (s3-manager-test--argv-records file)) count)))
   (s3-manager-test--argv-records file))
 
+(defun s3-manager-test--parameters (argv)
+  "Return the parsed `--cli-input-json' parameters in ARGV, or nil if none.
+Keys are symbols spelled as the API spells them, e.g. `Bucket'."
+  (let ((json (cadr (member "--cli-input-json" argv))))
+    (and json (json-parse-string json :object-type 'alist :array-type 'list))))
+
 (defun s3-manager-test--scratch-buffers ()
   "Return the transport's scratch buffers that are currently alive."
   (seq-filter (lambda (b)
@@ -185,10 +191,13 @@ one exit code for both cannot express it."
               (should (equal refreshed '("p" "bk" "archive/my photos/2026/")))
               (let ((records (s3-manager-test--argv-records argv-file)))
                 (should (= 2 (length records)))
-                (should (equal (member "s3api" (cadr records))
-                               '("s3api" "put-object" "--bucket" "bk"
-                                 "--key" "archive/my photos/2026/"
-                                 "--output" "json")))))))
+                (let ((argv (cadr records)))
+                  (should (equal (seq-take (member "s3api" argv) 2)
+                                 '("s3api" "put-object")))
+                  (should (equal (s3-manager-test--parameters argv)
+                                 '((Bucket . "bk")
+                                   (Key . "archive/my photos/2026/"))))
+                  (should (equal (last argv 2) '("--output" "json"))))))))
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-create-directory-preserves-existing-marker ()
@@ -1698,6 +1707,20 @@ that it still catches real mistakes: an invented flag exits 252 here."
                            "--generate-cli-skeleton" "output")))))))
 
 
+(ert-deftest s3-manager-test-cli-takes-dash-and-file-keys-in-json ()
+  "Keys the CLI would read as an option or a file are accepted inside the JSON.
+Only `--generate-cli-skeleton' runs, so no endpoint or credentials are used."
+  :tags '(cli)
+  (skip-unless (executable-find "aws"))
+  (let ((s3-manager-endpoint-url nil)
+        (s3-manager-endpoint-alist nil))
+    (dolist (key '("-foo" "file:///nonexistent"))
+      (should (= 0 (apply #'call-process "aws" nil nil nil
+                          (append (s3-manager--base-args nil)
+                                  (s3-manager--head-object-args "media" key)
+                                  '("--generate-cli-skeleton" "output"))))))))
+
+
 ;;;; Profile discovery and selection
 
 (defmacro s3-manager-test--with-clean-profiles (&rest body)
@@ -1872,11 +1895,112 @@ timers as well as sentinels."
                    (push (apply #'format fmt args) messages))))
         (s3-manager-test--with-fake-aws (:stdout "")
           (s3-manager-read-profile (lambda (p) (setq chosen p)))
-          (s3-manager-test--wait (lambda () messages) 2)))
+          (s3-manager-test--wait
+           (lambda ()
+             (seq-find (lambda (m) (string-match-p "aws configure" m)) messages))
+           2)))
       (should-not prompted)
       (should (eq chosen 'none))
       (should (seq-find (lambda (m) (string-match-p "aws configure" m))
                         messages)))))
+
+(ert-deftest s3-manager-test-profile-discovery-survives-its-buffer-being-killed ()
+  "The discovery runs in its own buffer, so killing the caller's loses nothing."
+  (s3-manager-test--with-clean-profiles
+    (let ((result 'pending)
+          (caller (generate-new-buffer " *profile-caller*")))
+      (s3-manager-test--with-fake-aws (:stdout "default\\nproduction\\n")
+        (with-current-buffer caller
+          (s3-manager--with-profiles (lambda (p) (setq result p))))
+        (kill-buffer caller)
+        (should (s3-manager-test--wait (lambda () (not (eq result 'pending))))))
+      (should (equal result '("default" "production"))))))
+
+(ert-deftest s3-manager-test-profile-discovery-retries-after-the-cli-cannot-start ()
+  "A discovery that never starts leaves nothing waiting, so the next call tries again."
+  (s3-manager-test--with-clean-profiles
+    (let ((s3-manager-aws-program "/nonexistent/s3-manager-aws"))
+      (condition-case nil (s3-manager--with-profiles #'ignore) (error nil)))
+    (should-not s3-manager--profiles-waiting)
+    (let ((result 'pending))
+      (s3-manager-test--with-fake-aws (:stdout "default\\n")
+        (s3-manager--with-profiles (lambda (p) (setq result p)))
+        (should (s3-manager-test--wait (lambda () (not (eq result 'pending))))))
+      (should (equal result '("default"))))))
+
+(ert-deftest s3-manager-test-forget-profiles-clears-a-stuck-discovery ()
+  (s3-manager-test--with-clean-profiles
+    (setq s3-manager--profiles-waiting (list #'ignore))
+    (cl-letf (((symbol-function 'message) #'ignore))
+      (s3-manager-forget-profiles))
+    (should-not s3-manager--profiles-waiting)
+    (should-not s3-manager--profiles)))
+
+(ert-deftest s3-manager-test-failing-profile-callback-does-not-stop-the-others ()
+  "When the first waiting callback signals, the second still runs."
+  (s3-manager-test--with-clean-profiles
+    (s3-manager-test--with-fresh-error-buffer
+      (let ((second 'pending))
+        (s3-manager-test--with-fake-aws (:stdout "default\\n")
+          (s3-manager--with-profiles (lambda (_) (error "First callback broke")))
+          (s3-manager--with-profiles (lambda (p) (setq second p)))
+          (should (s3-manager-test--wait (lambda () (not (eq second 'pending))))))
+        (should (equal second '("default")))))))
+
+(ert-deftest s3-manager-test-profile-discovery-announces-itself ()
+  (s3-manager-test--with-clean-profiles
+    (let ((messages nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages))))
+        (s3-manager-test--with-fake-aws (:stdout "default\\n")
+          (s3-manager--with-profiles #'ignore)
+          (should (member "S3: reading AWS profiles..." messages))
+          (should (s3-manager-test--wait (lambda () s3-manager--profiles)))))
+      (should (member "S3: reading AWS profiles..." messages)))))
+
+(defun s3-manager-test--prompt-profile (profiles history)
+  "Return what `s3-manager-read-profile' offers for PROFILES after HISTORY.
+The result is a plist: :prompt, :default and :chosen (the callback's argument)."
+  (let ((seen nil) (chosen 'none))
+    (s3-manager-test--with-clean-profiles
+      (setq s3-manager--profiles profiles
+            s3-manager--profile-history history)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (prompt _coll _pred _req _init _hist default &rest _)
+                   (setq seen (list prompt default))
+                   (or default "production"))))
+        (s3-manager-read-profile (lambda (p) (setq chosen p)))))
+    (list :prompt (car seen) :default (cadr seen) :chosen chosen)))
+
+(ert-deftest s3-manager-test-profile-prompt-offers-the-last-choice-as-default ()
+  (let ((run (s3-manager-test--prompt-profile
+              '("default" "production" "minio") '("minio" "production"))))
+    (should (equal (plist-get run :default) "minio"))
+    (should (string-match-p "(default minio)" (plist-get run :prompt)))))
+
+(ert-deftest s3-manager-test-profile-prompt-falls-back-to-default-profile ()
+  (let ((run (s3-manager-test--prompt-profile
+              '("default" "production") '("gone"))))
+    (should (equal (plist-get run :default) "default"))
+    (should (string-match-p "(default default)" (plist-get run :prompt)))))
+
+(ert-deftest s3-manager-test-profile-prompt-has-no-default-without-one ()
+  (let ((run (s3-manager-test--prompt-profile '("production") nil)))
+    (should-not (plist-get run :default))
+    (should-not (string-match-p "(default" (plist-get run :prompt)))))
+
+(ert-deftest s3-manager-test-empty-profile-answer-is-refused ()
+  (let ((called nil))
+    (s3-manager-test--with-clean-profiles
+      (setq s3-manager--profiles '("default" "production"))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) "")))
+        (let ((err (should-error (s3-manager-read-profile
+                                  (lambda (_) (setq called t)))
+                                 :type 'user-error)))
+          (should (string-match-p "No profile chosen" (cadr err))))))
+    (should-not called)))
 
 (ert-deftest s3-manager-test-profile-discovery-failure-is-reported ()
   (s3-manager-test--with-clean-profiles
@@ -2119,6 +2243,14 @@ With :noquery t, Emacs would not even prompt about it at exit."
   (should (equal (s3-manager--parent-prefix "") ""))
   (should (equal (s3-manager--parent-prefix "a/b/c/") "a/b/")))
 
+(ert-deftest s3-manager-test-parent-prefix-keeps-newlines-and-stops-at-the-root ()
+  "Newlines are ordinary characters in a prefix, and the root has no parent."
+  (should (equal (s3-manager--parent-prefix "") ""))
+  (should (equal (s3-manager--parent-prefix "a/") ""))
+  (should (equal (s3-manager--parent-prefix "a/b/") "a/"))
+  (should (equal (s3-manager--parent-prefix "a/b\nc/d/") "a/b\nc/"))
+  (should (equal (s3-manager--parent-prefix "/") "")))
+
 (ert-deftest s3-manager-test-entries-from-root-listing ()
   "CommonPrefixes become directories, Contents become objects."
   (let ((entries (s3-manager--entries-from-listing
@@ -2344,18 +2476,15 @@ this silently."
     (setq s3-manager--bucket "media"
           s3-manager--prefix ""
           s3-manager-page-size 1000)
-    (should (equal (s3-manager--list-objects-args)
-                   '("s3api" "list-objects-v2" "--bucket" "media"
-                     "--delimiter" "/"
-                     "--no-paginate" "--max-keys" "1000"
-                     "--output" "json")))
+    (let ((argv (s3-manager--list-objects-args)))
+      (should (equal (seq-take argv 2) '("s3api" "list-objects-v2")))
+      (should (equal (s3-manager-test--parameters argv)
+                     '((Bucket . "media") (Delimiter . "/") (MaxKeys . 1000))))
+      (should (equal (last argv 3) '("--no-paginate" "--output" "json"))))
     (setq s3-manager--prefix "videos/2026/")
-    (should (equal (s3-manager--list-objects-args)
-                   '("s3api" "list-objects-v2" "--bucket" "media"
-                     "--prefix" "videos/2026/"
-                     "--delimiter" "/"
-                     "--no-paginate" "--max-keys" "1000"
-                     "--output" "json")))))
+    (should (equal (s3-manager-test--parameters (s3-manager--list-objects-args))
+                   '((Bucket . "media") (Prefix . "videos/2026/")
+                     (Delimiter . "/") (MaxKeys . 1000))))))
 
 (ert-deftest s3-manager-test-listing-never-uses-max-items ()
   "`--max-items' drops CommonPrefixes from a truncated listing.
@@ -2369,13 +2498,14 @@ and prefixes together."
     (setq s3-manager--bucket "media"
           s3-manager--prefix ""
           s3-manager-page-size 250)
-    (let ((args (s3-manager--list-objects-args "TOK")))
+    (let* ((args (s3-manager--list-objects-args "TOK"))
+           (params (s3-manager-test--parameters args)))
       (should-not (member "--max-items" args))
       (should-not (member "--page-size" args))
       (should-not (member "--starting-token" args))
       (should (member "--no-paginate" args))
-      (should (equal (cadr (member "--max-keys" args)) "250"))
-      (should (equal (cadr (member "--continuation-token" args)) "TOK")))))
+      (should (equal (alist-get 'MaxKeys params) 250))
+      (should (equal (alist-get 'ContinuationToken params) "TOK")))))
 
 (ert-deftest s3-manager-test-truncated-listing-is-flagged ()
   (with-temp-buffer
@@ -2762,12 +2892,14 @@ and no Emacs file browser behaves that way."
     (s3-manager-mode)
     (setq s3-manager--bucket "media" s3-manager--prefix ""
           s3-manager-page-size 1000)
-    (let ((args (s3-manager--list-objects-args "TOKEN123")))
-      (should (equal (cadr (member "--continuation-token" args)) "TOKEN123"))
-      (should (equal (cadr (member "--max-keys" args)) "1000")))
+    (let ((params (s3-manager-test--parameters
+                   (s3-manager--list-objects-args "TOKEN123"))))
+      (should (equal (alist-get 'ContinuationToken params) "TOKEN123"))
+      (should (equal (alist-get 'MaxKeys params) 1000)))
     ;; Absent when there is nothing to resume from.
-    (should-not (member "--continuation-token"
-                        (s3-manager--list-objects-args)))))
+    (should-not (alist-get 'ContinuationToken
+                           (s3-manager-test--parameters
+                            (s3-manager--list-objects-args))))))
 
 (ert-deftest s3-manager-test-render-truncated-caches-the-token ()
   "A partly-loaded prefix resumes rather than restarting."
@@ -2837,7 +2969,8 @@ and no Emacs file browser behaves that way."
                 (should (s3-manager-test--wait
                          (lambda () (null s3-manager--status)))))
               (let ((argv (car (s3-manager-test--argv-records argv-file))))
-                (should (equal (cadr (member "--continuation-token" argv))
+                (should (equal (alist-get 'ContinuationToken
+                                          (s3-manager-test--parameters argv))
                                token))))
             ;; And it appended.
             (should (= 4 (length s3-manager--entries))))
@@ -3541,8 +3674,7 @@ Execution must delete exactly the flagged key."
               (s3-manager-test--wait #'ignore 0.3)))
           (let ((delete (seq-find (lambda (r) (member "delete-objects" r))
                                   (s3-manager-test--argv-records argv-file))))
-            (should (equal (cadr (member "--delete" delete))
-                           "{\"Objects\":[{\"Key\":\"a.txt\"}]}"))))
+            (should (equal (s3-manager-test--sent-keys delete) '("a.txt")))))
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-failed-listing-shows-no-parent-rows ()
@@ -3652,7 +3784,9 @@ Execution must delete exactly the flagged key."
                 (s3-manager-load-more)
                 (should (s3-manager-test--wait
                          (lambda () (null s3-manager--status))))))
-            (should (equal (mapcar (lambda (r) (cadr (member "--continuation-token" r)))
+            (should (equal (mapcar (lambda (r)
+                                     (alist-get 'ContinuationToken
+                                                (s3-manager-test--parameters r)))
                                    (s3-manager-test--argv-records argv-file))
                            '("tok-1" "tok-1")))))
       (delete-file argv-file))))
@@ -3693,11 +3827,12 @@ Execution must delete exactly the flagged key."
 
 ;;;; Deletion
 
-(ert-deftest s3-manager-test-delete-payload ()
-  "The payload is JSON in one argv element, so keys need no escaping by us."
-  (let ((payload (s3-manager--delete-payload '("a/b.txt" "we\"ird\nkey"))))
-    (should (equal payload
-                   "{\"Objects\":[{\"Key\":\"a/b.txt\"},{\"Key\":\"we\\\"ird\\nkey\"}]}"))))
+(ert-deftest s3-manager-test-delete-parameters ()
+  "The parameters are JSON naming the bucket and each key, so keys need no escaping by us."
+  (let ((json (s3-manager--json
+               (s3-manager--delete-parameters "media" '("a/b.txt" "we\"ird\nkey")))))
+    (should (equal json
+                   "{\"Bucket\":\"media\",\"Delete\":{\"Objects\":[{\"Key\":\"a/b.txt\"},{\"Key\":\"we\\\"ird\\nkey\"}]}}"))))
 
 (ert-deftest s3-manager-test-execute-argv ()
   (let ((argv-file (make-temp-file "s3-del-argv")))
@@ -3717,12 +3852,13 @@ Execution must delete exactly the flagged key."
                        (lambda ()
                          (zerop (hash-table-count s3-manager--marks)))))))
           (let ((argv (car (s3-manager-test--argv-records argv-file))))
-            (should (equal (seq-take argv 8)
+            (should (equal (seq-take argv 6)
                            '("--profile" "production"
                              "--no-cli-pager" "--no-cli-auto-prompt"
-                             "s3api" "delete-objects" "--bucket" "media")))
-            (should (equal (cadr (member "--delete" argv))
-                           "{\"Objects\":[{\"Key\":\"a.txt\"}]}"))))
+                             "s3api" "delete-objects")))
+            (should (equal (s3-manager-test--parameters argv)
+                           '((Bucket . "media")
+                             (Delete . ((Objects . (((Key . "a.txt")))))))))))
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-execute-refuses-without-marks ()
@@ -3842,12 +3978,10 @@ Only the entries and the marks exist; no rows are printed."
      ,@body))
 
 (defun s3-manager-test--sent-keys (argv)
-  "Return the keys in the --delete payload of the delete-objects ARGV, in order."
+  "Return the keys in the Delete parameters of the delete-objects ARGV, in order."
   (mapcar (lambda (object) (alist-get 'Key object))
           (alist-get 'Objects
-                     (json-parse-string (cadr (member "--delete" argv))
-                                        :object-type 'alist
-                                        :array-type 'list))))
+                     (alist-get 'Delete (s3-manager-test--parameters argv)))))
 
 (defun s3-manager-test--delete-stub (answer calls)
   "Return a stand-in for `s3-manager--aws-async' that answers delete-objects.
@@ -3974,28 +4108,37 @@ list in the car of CALLS, answered or not."
           (should-not (gethash "k1000" s3-manager--marks)))
       (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
 
+(defun s3-manager-test--delete-argument-bytes (bucket keys)
+  "Return the size in bytes of the whole `--cli-input-json' argument for KEYS."
+  (string-bytes
+   (cadr (member "--cli-input-json"
+                 (s3-manager--s3api-args
+                  "delete-objects" (s3-manager--delete-parameters bucket keys))))))
+
 (ert-deftest s3-manager-test-delete-batches-fit-the-argument-limit ()
-  "Every batch's payload fits the limit, and order and content survive the split."
-  (let* ((long (cl-loop for i below 1000
+  "Every batch's whole JSON argument fits the limit; order and content survive the split."
+  (let* ((bucket (make-string 255 ?b))
+         (long (cl-loop for i below 1000
                         collect (format "%s%04d" (make-string 196 ?x) i)))
          (keys (append '("we\"ird\nkey" "café/ñ.txt" "日本語/キー") long))
-         (batches (s3-manager--delete-batches keys)))
+         (batches (s3-manager--delete-batches bucket keys)))
     (should (> (length batches) 1))
     (should (equal (apply #'append batches) keys))
     (dolist (batch batches)
       (should (<= (length batch) s3-manager--delete-batch-size))
-      (should (<= (string-bytes (s3-manager--delete-payload batch))
+      (should (<= (s3-manager-test--delete-argument-bytes bucket batch)
                   s3-manager--delete-payload-limit)))))
 
 (ert-deftest s3-manager-test-delete-batches-of-short-keys-cap-at-1000 ()
-  (let ((batches (s3-manager--delete-batches (s3-manager-test--numbered-keys 1001))))
+  (let ((batches (s3-manager--delete-batches
+                  "media" (s3-manager-test--numbered-keys 1001))))
     (should (equal (mapcar #'length batches) '(1000 1)))))
 
 (ert-deftest s3-manager-test-delete-batches-give-an-oversize-key-its-own-batch ()
   (let* ((big (make-string (+ s3-manager--delete-payload-limit 100) ?b))
-         (batches (s3-manager--delete-batches (list "a" big "c"))))
+         (batches (s3-manager--delete-batches "media" (list "a" big "c"))))
     (should (equal batches (list (list "a") (list big) (list "c"))))
-    (should-not (s3-manager--delete-batches nil))))
+    (should-not (s3-manager--delete-batches "media" nil))))
 
 (ert-deftest s3-manager-test-execute-leaves-a-plain-mark-alone ()
   "`x' acts on the flags only: a general mark on another row survives."
@@ -4099,12 +4242,13 @@ only in the listing it ran from; marks in the prefix now shown survive."
           (should (seq-find (lambda (p) (string-match-p "s3://media/b\\.txt" p))
                             prompts))
           (let ((records (s3-manager-test--argv-records argv-file)))
-            (should (equal (car records)
+            (should (equal (seq-take (car records) 6)
                            '("--profile" "production"
                              "--no-cli-pager" "--no-cli-auto-prompt"
-                             "s3api" "delete-object"
-                             "--bucket" "media" "--key" "b.txt"
-                             "--output" "json")))
+                             "s3api" "delete-object")))
+            (should (equal (s3-manager-test--parameters (car records))
+                           '((Bucket . "media") (Key . "b.txt"))))
+            (should (equal (last (car records) 2) '("--output" "json")))
             ;; And the listing was re-read afterwards.
             (should (member "list-objects-v2" (cadr records)))))
       (delete-file argv-file))))
@@ -4951,12 +5095,13 @@ transfer is `s3', where they mean partial success."
                  (probe (nth 0 records))
                  (transfer (nth 1 records))
                  (name (file-name-nondirectory source)))
-            (should (equal probe
-                           (list "--profile" "production"
-                                 "--no-cli-pager" "--no-cli-auto-prompt"
-                                 "s3api" "head-object"
-                                 "--bucket" "media" "--key" name
-                                 "--output" "json")))
+            (should (equal (seq-take probe 6)
+                           '("--profile" "production"
+                             "--no-cli-pager" "--no-cli-auto-prompt"
+                             "s3api" "head-object")))
+            (should (equal (s3-manager-test--parameters probe)
+                           `((Bucket . "media") (Key . ,name))))
+            (should (equal (last probe 2) '("--output" "json")))
             (should (equal transfer
                            (list "--profile" "production"
                                  "--no-cli-pager" "--no-cli-auto-prompt"
@@ -5067,18 +5212,121 @@ transfer is `s3', where they mean partial success."
 
 (ert-deftest s3-manager-test-s3api-args-keep-order-and-ask-for-json ()
   "Arguments keep the order given, and JSON output always comes last."
-  (should (equal (s3-manager--s3api-args "put-object" "--bucket" "b"
-                                         "--key" "k/")
-                 '("s3api" "put-object" "--bucket" "b" "--key" "k/"
-                   "--output" "json")))
-  (should (equal (s3-manager--s3api-args "list-buckets")
+  (let ((argv (s3-manager--s3api-args "put-object" '((Bucket . "b") (Key . "k/"))
+                                      "--no-paginate")))
+    (should (equal (seq-take argv 2) '("s3api" "put-object")))
+    (should (equal (s3-manager-test--parameters argv)
+                   '((Bucket . "b") (Key . "k/"))))
+    (should (equal (last argv 3) '("--no-paginate" "--output" "json"))))
+  (should (equal (s3-manager--s3api-args "list-buckets" nil)
                  '("s3api" "list-buckets" "--output" "json"))))
+
+(defun s3-manager-test--literal-only-in-json-p (argv value)
+  "Assert VALUE is in ARGV's JSON argument and in no other argument."
+  (let ((json (cadr (member "--cli-input-json" argv))))
+    (should (string-search value json))
+    (dolist (arg argv)
+      (unless (equal arg json)
+        (should-not (string-search value arg))))))
+
+(defmacro s3-manager-test--capturing-argv (var &rest body)
+  "Run BODY with `s3-manager--aws-async' recording its argv, and return the last one."
+  (declare (indent 1))
+  `(let (,var)
+     (cl-letf (((symbol-function 's3-manager--aws-async)
+                (lambda (args &rest _) (push args ,var))))
+       ,@body)
+     (car ,var)))
+
+(defun s3-manager-test--folder-argv (prefix name)
+  "Return the put-object argv `s3-manager-create-directory' sends for NAME under PREFIX."
+  (let ((argv-file (make-temp-file "s3-folder-argv")))
+    (unwind-protect
+        (s3-manager-test--with-fake-aws
+            (:stdout "{}" :argv-file argv-file :head-exit 254
+             :head-stderr "An error occurred (404) when calling the HeadObject operation")
+          (with-temp-buffer
+            (s3-manager-mode)
+            (setq s3-manager--profile "p" s3-manager--bucket "media"
+                  s3-manager--prefix prefix)
+            (cl-letf (((symbol-function 'read-string) (lambda (&rest _) name))
+                      ((symbol-function 's3-manager--after-create-directory) #'ignore)
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-create-directory)
+              (cadr (s3-manager-test--wait-for-argv argv-file 2)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-tricky-values-stay-literal-in-the-json ()
+  "Keys, prefixes and tokens starting with \"-\" or \"file://\" reach the API unchanged, and only in the JSON."
+  (dolist (value '("-foo" "file:///nonexistent"))
+    (let* ((head (s3-manager-test--capturing-argv argv
+                   (s3-manager--head-object "media" value "Copy"
+                                            #'ignore #'ignore #'ignore)))
+           (put (s3-manager-test--folder-argv (concat value "/") "sub"))
+           (delete (s3-manager-test--capturing-argv argv
+                     (with-temp-buffer
+                       (s3-manager-mode)
+                       (setq s3-manager--profile "p" s3-manager--bucket "media")
+                       (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                                 ((symbol-function 'message) #'ignore))
+                         (s3-manager--delete-object value)))))
+           (batch (s3-manager--delete-args "media" (list value)))
+           (listing (with-temp-buffer
+                      (s3-manager-mode)
+                      (setq s3-manager--bucket "media"
+                            s3-manager--prefix (concat value "/"))
+                      (cons (s3-manager--list-objects-args)
+                            (s3-manager--list-objects-args value)))))
+      (s3-manager-test--literal-only-in-json-p head value)
+      (should (equal (alist-get 'Key (s3-manager-test--parameters head)) value))
+      (s3-manager-test--literal-only-in-json-p put (concat value "/"))
+      (should (equal (alist-get 'Key (s3-manager-test--parameters put))
+                     (concat value "/sub/")))
+      (s3-manager-test--literal-only-in-json-p delete value)
+      (should (equal (alist-get 'Key (s3-manager-test--parameters delete)) value))
+      (s3-manager-test--literal-only-in-json-p batch value)
+      (should (equal (s3-manager-test--sent-keys batch) (list value)))
+      (s3-manager-test--literal-only-in-json-p (cdr listing) value)
+      (should (equal (alist-get 'ContinuationToken
+                                (s3-manager-test--parameters (cdr listing)))
+                     value))
+      (s3-manager-test--literal-only-in-json-p (car listing) (concat value "/"))
+      (should (equal (alist-get 'Prefix (s3-manager-test--parameters (car listing)))
+                     (concat value "/"))))))
+
+(ert-deftest s3-manager-test-accented-key-with-newline-round-trips ()
+  (let* ((key "café/naïve\nkey.txt")
+         (argv (s3-manager--s3api-args
+                "head-object" `((Bucket . "media") (Key . ,key))))
+         (json (cadr (member "--cli-input-json" argv))))
+    (should (equal (alist-get 'Key (json-parse-string json :object-type 'alist))
+                   key))))
+
+(ert-deftest s3-manager-test-failed-call-reports-an-accented-key-readably ()
+  (s3-manager-test--with-fresh-error-buffer
+    (let ((result 'pending)
+          (argv (s3-manager--s3api-args
+                 "head-object" `((Bucket . "media") (Key . "café/naïve.txt")))))
+      (s3-manager-test--with-fake-aws (:exit 254 :stderr "An error occurred (403)")
+        (s3-manager-test--collect result
+          (s3-manager--aws-async
+           argv :profile "production" :parse nil
+           :on-success (lambda (p) (setq result (list :ok p)))
+           :on-error (lambda (e) (setq result (list :err e))))))
+      (should (eq (car result) :err))
+      (s3-manager--report-error (cadr result) "head-object")
+      ;; The shell-quoted command keeps the characters, not their UTF-8 bytes.
+      (let ((text (s3-manager-test--error-text)))
+        (should (string-match-p "caf\\\\?é/na\\\\?ïve\\.txt" text))
+        (should-not (string-search "\\303" text))))))
 
 (ert-deftest s3-manager-test-head-object-args-name-the-bucket ()
   "A copy probes its destination, which need not be this buffer's bucket."
-  (should (equal (s3-manager--head-object-args "backup" "a/b.txt")
-                 '("s3api" "head-object" "--bucket" "backup"
-                   "--key" "a/b.txt" "--output" "json"))))
+  (let ((argv (s3-manager--head-object-args "backup" "a/b.txt")))
+    (should (equal (seq-take argv 2) '("s3api" "head-object")))
+    (should (equal (s3-manager-test--parameters argv)
+                   '((Bucket . "backup") (Key . "a/b.txt"))))
+    (should (equal (last argv 2) '("--output" "json")))))
 
 (ert-deftest s3-manager-test-head-object-probes-the-bucket-it-was-given ()
   "The whole point of the extraction: probe the destination, not the source.
@@ -5101,9 +5349,10 @@ would miss an existing destination entirely."
              (lambda () (setq branch 'unknown)))
             (should (s3-manager-test--wait (lambda () branch))))
           (should (eq branch 'absent))
-          (let ((argv (car (s3-manager-test--argv-records argv-file))))
-            (should (member "backup" argv))
-            (should-not (member "media" argv))))
+          (let ((params (s3-manager-test--parameters
+                         (car (s3-manager-test--argv-records argv-file)))))
+            (should (equal (alist-get 'Bucket params) "backup"))
+            (should (equal (alist-get 'Key params) "a.txt"))))
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-upload-refusal-transfers-nothing ()
@@ -6294,9 +6543,8 @@ changed, personal configuration would silently stop taking effect."
             (should (= 2 (length records)))
             (let ((probe (nth 0 records)))
               (should (member "head-object" probe))
-              (should (equal "backup" (nth (1+ (seq-position probe "--bucket"))
-                                           probe)))
-              (should-not (member "media" probe)))
+              (should (equal (alist-get 'Bucket (s3-manager-test--parameters probe))
+                             "backup")))
             (should (member "s3://backup/README.md" (nth 1 records)))))
       (delete-file argv-file))))
 
@@ -6976,12 +7224,148 @@ the step after the probe.  The report is the one the failure leaves."
                               (buffer-string)))))
       (delete-file argv-file))))
 
+(cl-defun s3-manager-test--marker-job (&key (bucket "bk") (key "dst/") move)
+  "Return a recursive copy of src/ in bk to KEY in BUCKET (a move when MOVE)."
+  (s3-manager-copy-job--create
+   :profile "p" :source-bucket "bk" :source-key "src/"
+   :bucket bucket :key key :recursive t :move move))
+
+(defun s3-manager-test--marker-stub (markers fail-key log)
+  "Return a stand-in for `s3-manager--aws-async' answering folder-marker requests.
+The listing answers MARKERS, or fails when MARKERS is `fail'.  A put or
+delete of FAIL-KEY fails.  Each request is pushed onto the car of LOG."
+  (lambda (args &rest props)
+    (let ((params (s3-manager-test--parameters args))
+          (op (nth 1 args)))
+      (pcase op
+        ("list-objects-v2"
+         (push "list" (car log))
+         (if (eq markers 'fail)
+             (funcall (plist-get props :on-error)
+                      (list 's3-manager-cli-error op 254 "AccessDenied"))
+           (funcall (plist-get props :on-success) markers)))
+        ((or "put-object" "delete-object")
+         (let ((key (alist-get 'Key params)))
+           (push (format "%s %s" (if (equal op "put-object") "put" "delete") key)
+                 (car log))
+           (if (equal key fail-key)
+               (funcall (plist-get props :on-error)
+                        (list 's3-manager-cli-error op 254 "AccessDenied"))
+             (funcall (plist-get props :on-success) nil))))))))
+
+(defun s3-manager-test--run-marker-job (job markers &optional fail-key transfer-outcome)
+  "Run JOB with its folder markers answered by MARKERS, FAIL-KEY failing.
+TRANSFER-OUTCOME is `failure' to fail the main transfer, else it succeeds.
+Return a plist: :events, in order, with messages as their text, and :done,
+what DONE received, or `none' when it was never called."
+  (let ((log (list nil)) (done 'none))
+    (cl-letf (((symbol-function 's3-manager--reload) #'ignore)
+              ((symbol-function 's3-manager--transfer)
+               (lambda (_args _description &optional on-done on-failure &rest _)
+                 (if (eq transfer-outcome 'failure)
+                     (funcall on-failure)
+                   (funcall on-done))))
+              ((symbol-function 's3-manager--aws-async)
+               (s3-manager-test--marker-stub markers fail-key log))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (push (apply #'format fmt args) (car log)))))
+      (s3-manager--copy-start job (lambda (ok) (setq done ok))))
+    (list :events (reverse (car log)) :done done)))
+
+(ert-deftest s3-manager-test-recursive-copy-carries-folder-markers ()
+  "Each folder marker lands under the destination; success is announced after the last."
+  (let* ((run (s3-manager-test--run-marker-job
+               (s3-manager-test--marker-job) '("src/" "src/empty/")))
+         (events (plist-get run :events)))
+    (should (equal (butlast events) '("list" "put dst/" "put dst/empty/")))
+    (should (string-suffix-p "-- done" (car (last events))))
+    (should (eq (plist-get run :done) t))
+    (should-not (seq-some (lambda (e) (string-prefix-p "delete" e)) events))))
+
+(ert-deftest s3-manager-test-recursive-move-deletes-each-source-marker-after-its-copy ()
+  "A source marker is deleted after its own copy; one whose copy fails stays, and the job fails."
+  (s3-manager-test--with-fresh-error-buffer
+    (let* ((run (s3-manager-test--run-marker-job
+                 (s3-manager-test--marker-job :move t)
+                 '("src/" "src/empty/") "dst/empty/"))
+           (events (plist-get run :events)))
+      ;; The failed request is also reported as a message, before the last.
+      (should (equal (seq-take events 4)
+                     '("list" "put dst/" "delete src/" "put dst/empty/")))
+      (should (string-match-p "1 folder marker could not be moved"
+                              (car (last events))))
+      (should (eq (plist-get run :done) nil))
+      (should (string-match-p "put-object" (s3-manager-test--error-text))))))
+
+(ert-deftest s3-manager-test-move-into-a-bucket-root-deletes-without-a-put ()
+  "A folder landing on another bucket's root needs no marker there, but its own is deleted."
+  (let ((run (s3-manager-test--run-marker-job
+              (s3-manager-test--marker-job :bucket "other" :key "" :move t)
+              '("src/"))))
+    (should (equal (butlast (plist-get run :events)) '("list" "delete src/")))
+    (should-not (seq-some (lambda (e) (string-prefix-p "put" e))
+                          (plist-get run :events)))
+    (should (eq (plist-get run :done) t))))
+
+(ert-deftest s3-manager-test-null-marker-listing-announces-success ()
+  (let ((run (s3-manager-test--run-marker-job (s3-manager-test--marker-job) nil)))
+    (should (equal (butlast (plist-get run :events)) '("list")))
+    (should (string-suffix-p "-- done" (car (last (plist-get run :events)))))
+    (should (eq (plist-get run :done) t))))
+
+(ert-deftest s3-manager-test-failed-marker-listing-fails-the-job-and-touches-no-marker ()
+  (s3-manager-test--with-fresh-error-buffer
+    (let* ((run (s3-manager-test--run-marker-job
+                 (s3-manager-test--marker-job :move t) 'fail))
+           (events (plist-get run :events)))
+      (should (equal (seq-take events 1) '("list")))
+      (should (string-match-p "folder markers could not be listed"
+                              (car (last events))))
+      (should (eq (plist-get run :done) nil)))))
+
+(ert-deftest s3-manager-test-failed-transfer-sends-no-marker-listing ()
+  (s3-manager-test--with-fresh-error-buffer
+    (let ((run (s3-manager-test--run-marker-job
+                (s3-manager-test--marker-job) '("src/") nil 'failure)))
+      (should-not (member "list" (plist-get run :events)))
+      (should (eq (plist-get run :done) nil)))))
+
+(ert-deftest s3-manager-test-single-object-copy-sends-no-marker-listing ()
+  (let* ((job (s3-manager-copy-job--create
+               :profile "p" :source-bucket "bk" :source-key "a.txt"
+               :bucket "bk" :key "b.txt" :recursive nil :move nil))
+         (run (s3-manager-test--run-marker-job job nil)))
+    (should-not (member "list" (plist-get run :events)))
+    (should (eq (plist-get run :done) t))))
+
+(ert-deftest s3-manager-test-cancel-stops-the-folder-marker-step ()
+  "Marker requests are listed as operations, so cancelling stops them and DONE is not called."
+  (let ((done 'pending))
+    (s3-manager-test--in-object-buffer
+      (s3-manager-test--with-fake-aws (:stdout "null" :delay "5")
+        (cl-letf (((symbol-function 's3-manager--reload) #'ignore)
+                  ((symbol-function 's3-manager--transfer)
+                   (lambda (_args _description &optional on-done &rest _)
+                     (funcall on-done)))
+                  ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                  ((symbol-function 'message) #'ignore))
+          (s3-manager--copy-start (s3-manager-test--marker-job)
+                                  (lambda (ok) (setq done ok)))
+          (should (member "copying"
+                          (mapcar (lambda (p) (process-get p 's3-operation))
+                                  s3-manager--operations)))
+          (s3-manager-cancel)
+          (should (s3-manager-test--wait (lambda () (null s3-manager--operations)) 5))
+          (s3-manager-test--wait #'ignore 0.3)
+          (should (eq done 'pending)))))))
+
 (defun s3-manager-test--run-copy-with-outcome (outcome key move)
   "Run a copy of README.md to KEY (a move when MOVE) ending as OUTCOME.
 OUTCOME is `success', `failure' or `cancel'; the transfer is stubbed."
   (cl-letf (((symbol-function 's3-manager--reload) #'ignore)
             ((symbol-function 's3-manager--transfer)
-             (lambda (_args _description &optional on-done on-failure on-cancel)
+             (lambda (_args _description &optional on-done on-failure on-cancel _silent)
                (pcase outcome
                  ('success (funcall on-done))
                  ('failure (funcall on-failure))
@@ -7703,8 +8087,8 @@ open, which is what a parallel driver would trip."
           (let ((records (s3-manager-test--argv-records argv-file)))
             (should (= 2 (length records)))
             (dolist (r records)
-              (should (member "backup" r))
-              (should-not (member "media" r)))
+              (should (equal "backup"
+                             (alist-get 'Bucket (s3-manager-test--parameters r)))))
             ;; Both absent, so neither is reported as existing.
             (should (equal done '(nil nil)))))
       (delete-file argv-file))))

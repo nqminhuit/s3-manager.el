@@ -20,6 +20,9 @@
 (require 'subr-x)
 (require 'seq)
 
+(unless (and (fboundp 'json-parse-buffer) (json-available-p))
+  (error "s3-manager requires an Emacs built with native JSON support"))
+
 ;;;; Customization
 
 (defgroup s3-manager nil
@@ -410,13 +413,12 @@ The one way to join an S3 name to a local directory."
 
 (defun s3-manager--parent-prefix (prefix)
   "Return the prefix one level above PREFIX, or the empty string."
-  (if (string-empty-p prefix)
-      ""
-    ;; Drop the trailing slash first, then everything after the last one.
-    (let ((trimmed (substring prefix 0 (1- (length prefix)))))
-      (if (string-match "\\`\\(.*/\\)[^/]*\\'" trimmed)
-          (match-string 1 trimmed)
-        ""))))
+  ;; The last character is skipped: it is PREFIX's own trailing slash.
+  (if-let* (((not (string-empty-p prefix)))
+            (slash (cl-position ?/ prefix :from-end t
+                                :end (1- (length prefix)))))
+      (substring prefix 0 (1+ slash))
+    ""))
 
 
 ;;;; Rendering helpers
