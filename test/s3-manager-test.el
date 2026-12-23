@@ -3566,6 +3566,9 @@ list in the car of CALLS, answered or not."
           (should (seq-find (lambda (m)
                               (equal m "S3: deleted 1000, 1500 failed -- see *S3 Manager Error*"))
                             messages))
+          (with-current-buffer "*S3 Manager Error*"
+            (should (string-match-p "^=== .*  delete-objects$" (buffer-string)))
+            (should (string-match-p "InternalError" (buffer-string))))
           (should (= 1500 (hash-table-count s3-manager--marks)))
           (should (gethash "k1001" s3-manager--marks))
           (should-not (gethash "k1000" s3-manager--marks)))
@@ -3845,7 +3848,12 @@ Unrelated prefixes stay cached."
           (should (seq-find (lambda (m) (string-match-p "see \\*S3 Manager Error\\*" m))
                             messages))
           (with-current-buffer "*S3 Manager Error*"
-            (should (string-match-p "AccessDenied" (buffer-string)))))
+            (should (string-match-p "AccessDenied" (buffer-string)))
+            ;; The re-listing fails with the same stderr, so only the delete's
+            ;; own report names the operation that was refused.
+            (should (string-match-p "^=== .*  delete-object$" (buffer-string)))
+            (should (string-match-p "^command +: .*s3api delete-object"
+                                    (buffer-string)))))
       (delete-file argv-file)
       (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
 
@@ -3901,7 +3909,10 @@ listings under the prefix are dropped and re-read, not kept."
                              '("production" nil "media" "sub/deep/"))))
               (should (s3-manager--cache-get '("production" nil "media" "other/")))))
           (with-current-buffer "*S3 Manager Error*"
-            (should (string-match-p "boom: partial failure" (buffer-string)))))
+            (should (string-match-p "boom: partial failure" (buffer-string)))
+            (should (string-match-p "^=== .*  s3 rm --recursive$" (buffer-string)))
+            (should (string-match-p "^command +: .*s3 rm s3://media/sub/"
+                                    (buffer-string)))))
       (delete-file argv-file)
       (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
 
