@@ -83,7 +83,7 @@ Also `M-x`: `s3-manager-switch-profile`, `s3-manager-get`,
 `s3-manager-clear-cache`, `s3-manager-forget-profiles`,
 `s3-manager-list-profiles`.
 
-Nothing to configure for Evil. The keys in the table above, except `n` and `p`, take precedence over Evil's; every other key, `h`, `0`, `?`, `n` and `SPC` included, does what Evil says, so move with `j` and `k`. A key you add to `s3-manager-mode-map`, with `keymap-set` or `evil-define-key`, works too, even after the package has loaded.
+Nothing to configure for Evil. The keys in the table above, except `n`, `p` and `w`, take precedence over Evil's; every other key, `h`, `0`, `?`, `n`, `w` and `SPC` included, does what Evil says, so move with `j` and `k`. A key you add to `s3-manager-mode-map`, with `keymap-set` or `evil-define-key`, works too, even after the package has loaded.
 
 **One exception, if you have made `m` a prefix** — `mhh`, `mcc` and the like
 bound in `global-map`. A global prefix outranks even an overriding map, so `m`
@@ -96,6 +96,13 @@ waits for a second key instead of marking, silently. Measured; `doc/SPEC.md`
 ```
 
 `m` is the only key this affects in practice — the other keys checked were unaffected.
+
+To copy addresses under Evil, give `s3-manager-copy-uri` a key of your own. If you already have one that copies the path of the file at point, remap its command and the same key copies the `s3://` address in a listing:
+
+```elisp
+(with-eval-after-load 's3-manager
+  (keymap-set s3-manager-mode-map "<remap> <my-copy-file-path>" #'s3-manager-copy-uri))
+```
 
 ### Marks
 

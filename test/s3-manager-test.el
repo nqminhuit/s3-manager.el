@@ -7288,6 +7288,7 @@ another."
     (should (eq (key-binding (kbd "0")) #'evil-beginning-of-line))
     (should (eq (key-binding (kbd "?")) #'evil-search-backward))
     (should (eq (key-binding (kbd "SPC")) #'evil-forward-char))
+    (should (eq (key-binding (kbd "w")) #'evil-forward-word-begin))
     ;; Bound in the parent maps, which the overriding map leaves out.
     (should (eq (key-binding (kbd "n")) #'evil-search-next))
     (should (eq (key-binding (kbd "p")) #'evil-paste-after))
@@ -7320,7 +7321,6 @@ changed, personal configuration would silently stop taking effect."
       (should (eq (key-binding (kbd "d")) #'s3-manager-mark-delete))
       (should (eq (key-binding (kbd "x")) #'s3-manager-execute))
       (should (eq (key-binding (kbd "R")) #'s3-manager-rename))
-      (should (eq (key-binding (kbd "w")) #'s3-manager-copy-uri))
       (should (eq (key-binding (kbd "q")) #'quit-window))
       (should (eq (key-binding (kbd "S")) (keymap-lookup s3-manager-mode-map "S"))))))
 
@@ -7334,6 +7334,18 @@ changed, personal configuration would silently stop taking effect."
         (s3-manager-test--with-evil-buffer 'normal
           (should (eq (key-binding (kbd "K")) #'s3-manager-refresh))))
     (keymap-unset s3-manager-mode-map "K" t)))
+
+(ert-deftest s3-manager-test-evil-honours-a-user-key-and-remap-for-copy-uri ()
+  "`w' is Evil's only while it holds the default; a remapped command follows."
+  :tags '(evil)
+  (skip-unless (ignore-errors (require 'evil nil t)))
+  (let ((s3-manager-mode-map (copy-keymap s3-manager-mode-map)))
+    (keymap-set s3-manager-mode-map "w" #'s3-manager-refresh)
+    (keymap-set s3-manager-mode-map "<remap> <list-buffers>" #'s3-manager-copy-uri)
+    (s3-manager-test--with-evil-buffer 'normal
+      (should (eq (key-binding (kbd "w")) #'s3-manager-refresh))
+      (should (eq (command-remapping 'list-buffers) #'s3-manager-copy-uri)))
+    (evil-normalize-keymaps)))
 
 
 ;;;; Copy between S3 locations
