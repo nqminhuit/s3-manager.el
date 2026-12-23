@@ -88,10 +88,11 @@ do not apply, so neither key may be assumed to exist."
 
 (cl-defstruct (s3-manager-page (:constructor s3-manager-page--create)
                                (:copier nil))
-  "A cached listing: what was rendered, and where it stopped."
-  rows          ; `tabulated-list-entries', ready to install
+  "A cached listing: what was listed, and where it stopped."
   entries       ; list of `s3-manager-entry', nil for a bucket list
+  buckets       ; `Buckets' of a `list-buckets' response, else nil
   next-token    ; continuation token, or nil when the listing is complete
+  pages         ; number of pages loaded
   time)         ; `float-time' of caching; orders eviction, never expires
 
 (defvar s3-manager--cache (make-hash-table :test #'equal)
@@ -115,29 +116,41 @@ from another -- which a copy's destination needs."
   "Return the cached page for KEY, or nil."
   (gethash key s3-manager--cache))
 
-(defun s3-manager--cache-evict ()
-  "Drop the oldest cached pages until the table is within its cap."
-  (while (> (hash-table-count s3-manager--cache) s3-manager-cache-max-entries)
-    (let ((oldest nil) (oldest-time nil))
-      (maphash (lambda (key page)
-                 (let ((time (s3-manager-page-time page)))
-                   (when (or (null oldest-time) (< time oldest-time))
-                     (setq oldest key oldest-time time))))
-               s3-manager--cache)
-      (if oldest
-          (remhash oldest s3-manager--cache)
-        ;; Nothing to drop; stop rather than spin.
-        (setq s3-manager-cache-max-entries
-              (hash-table-count s3-manager--cache))))))
+(defun s3-manager--page-rows-count (page)
+  "Return the number of rows PAGE renders to."
+  (+ (length (s3-manager-page-entries page))
+     (length (s3-manager-page-buckets page))))
 
-(defun s3-manager--cache-put (key rows entries next-token)
-  "Cache ROWS, ENTRIES and NEXT-TOKEN under KEY."
-  (puthash key (s3-manager-page--create :rows rows
-                                        :entries entries
+(defun s3-manager--cache-evict (keep)
+  "Drop the oldest cached pages, never KEEP, until both caps hold."
+  (let ((rows 0))
+    (maphash (lambda (_key page)
+               (setq rows (+ rows (s3-manager--page-rows-count page))))
+             s3-manager--cache)
+    (while (and (> (hash-table-count s3-manager--cache) 1)
+                (or (> (hash-table-count s3-manager--cache)
+                       s3-manager-cache-max-entries)
+                    (> rows s3-manager-cache-max-rows)))
+      (let ((oldest nil) (oldest-page nil))
+        (maphash (lambda (key page)
+                   (when (and (not (equal key keep))
+                              (or (null oldest-page)
+                                  (< (s3-manager-page-time page)
+                                     (s3-manager-page-time oldest-page))))
+                     (setq oldest key oldest-page page)))
+                 s3-manager--cache)
+        (setq rows (- rows (s3-manager--page-rows-count oldest-page)))
+        (remhash oldest s3-manager--cache)))))
+
+(defun s3-manager--cache-put (key entries next-token &optional pages buckets)
+  "Cache ENTRIES, NEXT-TOKEN, PAGES loaded and BUCKETS under KEY."
+  (puthash key (s3-manager-page--create :entries entries
+                                        :buckets buckets
                                         :next-token next-token
+                                        :pages (or pages 1)
                                         :time (float-time))
            s3-manager--cache)
-  (s3-manager--cache-evict))
+  (s3-manager--cache-evict key))
 
 (defun s3-manager--cache-invalidate (key)
   "Forget the cached listing for KEY."
