@@ -569,8 +569,9 @@ The first page renders immediately. If the response contains
   [ 1000 shown — press + to load more ]
 ```
 
-`+` (`s3-manager-load-more`) issues the same request with `--starting-token` and
-**appends** to `s3-manager--entries`, preserving point.
+`+` (`s3-manager-load-more`) issues the same request with `--continuation-token` and **appends** to `s3-manager--entries`, preserving point. A numeric prefix fetches that many pages (below 1 means one), one request after another, and renders once, since each render costs time proportional to the rows shown.
+
+The buffer remembers how many pages it has loaded (`s3-manager--pages`, reset to 1 when the prefix changes). A re-read of the same prefix fetches as many again and renders once, when all have arrived or the listing ends early; the old rows stay visible meanwhile. `+` with more than one page to fetch messages its progress (`S3: loaded 3 of 10 pages`); a re-read stays quiet, so it does not hide the outcome of the write before it. If a later page fails, the pages that arrived are rendered and cached with the token of the last good one, so `+` resumes there, and the error is reported. Every request in the chain is registered and generation-checked, so navigating away or `g r` stops it.
 
 `s3 cp --recursive` and `s3 rm --recursive` are exempt: those are single CLI
 invocations that stream internally and never materialize a listing in Emacs.
@@ -600,8 +601,7 @@ and is what users expect.
 
 A write re-reads whatever it invalidates and is on screen. Profile, bucket and keys are recorded when the write is confirmed, never read from the buffer when the call lands. `s3-manager--cache-purge` takes `(PROFILE BUCKET &optional PREFIX)` and derives the endpoint itself.
 
-Cached pages store the accumulated entries *and* the `NextToken`, so returning
-to a partially-loaded prefix resumes rather than restarts.
+Cached pages store the accumulated entries (for the bucket list, the `Buckets` of the response), the `NextToken` and the number of pages, so returning to a partially-loaded prefix resumes rather than restarts. Rendered rows are not cached: they are rebuilt on install.
 
 **Implementation note.** Recursive invalidation must collect keys first and
 delete afterwards — `remhash` during `maphash` is not documented as safe:
@@ -623,8 +623,7 @@ them is a correctness bug specifically for the S3-compatible use case this
 package exists to serve. The key is therefore
 `(PROFILE ENDPOINT BUCKET PREFIX)`.
 
-Cap the table (`s3-manager-cache-max-entries`, default 200, evicting the oldest
-on insert) so a deep tree walk cannot retain listings indefinitely.
+Cap the table by listings (`s3-manager-cache-max-entries`, default 200) and by total rows (`s3-manager-cache-max-rows`, default 100000), evicting the oldest on insert until both hold, so a deep tree walk cannot retain listings indefinitely. The page just stored is never evicted, even if it alone exceeds the row cap.
 
 ---
 
@@ -649,9 +648,11 @@ breaks point restoration across revert."
   storage-class)  ; string, or nil
 
 (cl-defstruct (s3-manager-page (:copier nil))
-  entries         ; list of s3-manager-entry
+  entries         ; list of s3-manager-entry, nil for the bucket list
+  buckets         ; `Buckets' of a list-buckets response, else nil
   next-token      ; string or nil
-  truncated)      ; boolean
+  pages           ; number of pages loaded
+  time)           ; orders eviction
 ```
 
 ### 6.1 JSON → entries
@@ -840,6 +841,8 @@ the entry whose key matches the recorded one — restoring by **key rather than 
 line number**, so it still lands correctly if the listing changed underneath.
 
 At the bucket root, `^` returns to the bucket-list buffer.
+
+Every render places point in the buffer and in every window showing it, on any frame. An explicit target (`^`) or key (after a write) applies to all of them. Otherwise each keeps its own row, matched by S3 key or bucket name so that a changed size or date does not lose it; if that row is gone, the next surviving row below it, else the nearest above. With nothing to go by, such as a new prefix, point is on the first entry, never on the column titles; an empty listing leaves it at `point-min`.
 
 ### 8.4 Header line
 
@@ -1096,8 +1099,7 @@ start means the object browser adds its layout without touching the mode body.
 
 Starting a listing sets `s3-manager--status` to `loading` and updates the header
 line to show `Loading…`; the previous contents remain visible and readable until
-the new data arrives, rather than blanking the buffer. On arrival,
-`tabulated-list-print` is called with `REMEMBER-POS` non-nil.
+the new data arrives, rather than blanking the buffer. On arrival, point is placed as §8.3 describes.
 
 When the prefix changes, the old rows stay readable but cannot be acted on: entries and continuation token are dropped at once, and `s3-manager--entry-at-point` refuses while `s3-manager--rows-stale` is set. If the listing fails, those rows are blanked. A failed refresh of the same prefix keeps its rows.
 
@@ -1193,7 +1195,7 @@ and preserved CRs *look* stripped.
 | `^` | `s3-manager-up` | parent prefix, or back to bucket list |
 | `g r` | `s3-manager-refresh` | invalidate cache for this prefix and re-list |
 | `g g` | `s3-manager-beginning-of-listing` | first row, skipping the column header |
-| `+` | `s3-manager-load-more` | fetch the next page |
+| `+` | `s3-manager-load-more` | fetch the next page, or N pages with a numeric prefix |
 | `C` | `s3-manager-copy` | copy to the other window: Dired, or nothing there, → download; an S3 listing → server-side (§11.10) |
 | `c` | `s3-manager-copy-to` | copy to a prompted S3 location (§11.10) |
 | `r` | `s3-manager-rename` | rename, or move elsewhere in S3 (§11.10) |

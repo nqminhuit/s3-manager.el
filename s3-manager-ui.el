@@ -368,34 +368,141 @@ Ordered like `s3-manager--object-list-format', for the same reason: a
 bucket name may run to 63 characters and would misalign the date.
 `Created' is ISO-8601, so it sorts correctly as a string.")
 
+(defun s3-manager--row-key (id)
+  "Return the S3 key, or bucket name, of the row whose id is ID."
+  ;; Bucket-list ids are bare strings.
+  (if (s3-manager-entry-p id) (s3-manager-entry-key id) id))
+
+(defun s3-manager--row-key-at (position)
+  "Return the key of the row at POSITION, or nil."
+  (when-let* ((id (tabulated-list-get-id position)))
+    (s3-manager--row-key id)))
+
+(defun s3-manager--listed-keys (&optional wanted)
+  "Return a table of the keys in `tabulated-list-entries'.
+With WANTED, a list, hold only those, which spares hashing a large listing."
+  (let ((table (make-hash-table :test #'equal)))
+    (dolist (row tabulated-list-entries table)
+      (let ((key (s3-manager--row-key (car row))))
+        (when (or (null wanted) (member key wanted))
+          (puthash key t table))))))
+
+(defun s3-manager--row-survives-p (keys)
+  "Return non-nil when the row at point has its key in the table KEYS."
+  (when-let* ((id (tabulated-list-get-id)))
+    (gethash (s3-manager--row-key id) keys)))
+
+(defun s3-manager--surviving-spot (position keys)
+  "Return (KEY . COLUMN) for the row that point at POSITION should follow.
+That is its own row if KEYS has it, else the next one below, else above."
+  (save-excursion
+    (goto-char position)
+    (let ((column (current-column)))
+      (forward-line 0)
+      ;; A line with no id, short of the end, is the column titles.
+      (when (or (tabulated-list-get-id) (eobp))
+        (let ((start (point)))
+          (while (not (or (eobp) (s3-manager--row-survives-p keys)))
+            (forward-line 1))
+          (when (eobp)
+            (goto-char start)
+            (while (and (not (s3-manager--row-survives-p keys))
+                        (zerop (forward-line -1))))))
+        (when (s3-manager--row-survives-p keys)
+          (cons (s3-manager--row-key (tabulated-list-get-id)) column))))))
+
+(defun s3-manager--row-positions (spots)
+  "Return a table from each key in SPOTS to its row's position, in one pass."
+  (let ((positions (make-hash-table :test #'equal))
+        (missing 0))
+    (dolist (spot spots)
+      (when spot (puthash (car spot) nil positions)))
+    (setq missing (hash-table-count positions))
+    (save-excursion
+      (goto-char (point-min))
+      (while (and (> missing 0) (not (eobp)))
+        (when-let* ((id (tabulated-list-get-id))
+                    (key (s3-manager--row-key id)))
+          ;; The default t skips keys nobody wants.
+          (unless (gethash key positions t)
+            (puthash key (point) positions)
+            (setq missing (1- missing))))
+        (forward-line 1)))
+    positions))
+
+(defun s3-manager--goto-first-entry ()
+  "Put point on the first entry, or at `point-min' in an empty listing."
+  (goto-char (point-min))
+  (while (and (not (eobp)) (not (tabulated-list-get-id)))
+    (forward-line 1))
+  (when (eobp) (goto-char (point-min))))
+
 (defun s3-manager--print-list ()
-  "Print the list, restoring point to the row that was asked for.
-REMEMBER-POS matches the id already at point, which is useless when the
-whole listing is replaced, so moving up supplies the row explicitly."
-  (let ((target s3-manager--restore-target)
-        (key s3-manager--restore-key))
+  "Print the list, then place point in the buffer and every window showing it.
+The row asked for wins; otherwise each keeps its own row, or a neighbour."
+  (let* ((target s3-manager--restore-target)
+         (key s3-manager--restore-key)
+         (windows (get-buffer-window-list nil nil t))
+         ;; nil stands for the buffer's own point, and comes last so it sticks.
+         (places (append windows (list nil)))
+         (old-rows (and (not s3-manager--rows-stale) (< (point-min) (point-max))))
+         (position (lambda (window) (if window (window-point window) (point))))
+         (own (and old-rows (not target)
+                   (mapcar (lambda (window)
+                             (s3-manager--row-key-at (funcall position window)))
+                           places)))
+         (keys (and (not target) (or key old-rows)
+                    (s3-manager--listed-keys (delq nil (cons key (copy-sequence own))))))
+         (asked (or target (and key (gethash key keys))))
+         (spots (when (and old-rows (not asked))
+                  ;; A neighbour is only needed once some row has gone.
+                  (unless (cl-every (lambda (row) (and row (gethash row keys))) own)
+                    (setq keys (s3-manager--listed-keys)))
+                  (mapcar (lambda (window)
+                            (s3-manager--surviving-spot
+                             (funcall position window) keys))
+                          places))))
     (setq s3-manager--restore-target nil
           s3-manager--restore-key nil)
-    (tabulated-list-print (null target))
+    (tabulated-list-print)
     (setq s3-manager--rows-stale nil)
-    (cond (target (s3-manager--goto-entry target))
-          (key (s3-manager--goto-key key)))))
+    (cond
+     (asked
+      (if target
+          (s3-manager--goto-entry target)
+        (s3-manager--goto-key key))
+      (dolist (window windows)
+        (set-window-point window (point))))
+     (t
+      (let ((positions (s3-manager--row-positions spots)))
+        (dolist (window places)
+          (let* ((spot (pop spots))
+                 (position (and spot (gethash (car spot) positions))))
+            (if (not position)
+                (s3-manager--goto-first-entry)
+              (goto-char position)
+              (move-to-column (cdr spot))))
+          (when window
+            (set-window-point window (point)))))))))
+
+(defun s3-manager--bucket-rows (buckets)
+  "Return the `tabulated-list-entries' for BUCKETS of a `list-buckets' response."
+  (mapcar (lambda (bucket)
+            (let ((name (alist-get 'Name bucket)))
+              ;; The bucket name is the entry id: what every command
+              ;; here needs, and stable across a re-sort.
+              (list name
+                    (vector (s3-manager--format-date
+                             (alist-get 'CreationDate bucket))
+                            name))))
+          buckets))
 
 (defun s3-manager--render-buckets (response)
   "Render the `s3api list-buckets' RESPONSE into the current buffer."
-  (setq s3-manager--next-token nil)
-  (setq tabulated-list-entries
-        (mapcar (lambda (bucket)
-                  (let ((name (alist-get 'Name bucket)))
-                    ;; The bucket name is the entry id: what every command
-                    ;; here needs, and stable across a re-sort.
-                    (list name
-                          (vector (s3-manager--format-date
-                                   (alist-get 'CreationDate bucket))
-                                  name))))
-                (alist-get 'Buckets response)))
-  (s3-manager--cache-put (s3-manager--cache-key)
-                         tabulated-list-entries nil nil)
+  (let ((buckets (alist-get 'Buckets response)))
+    (setq s3-manager--next-token nil
+          tabulated-list-entries (s3-manager--bucket-rows buckets))
+    (s3-manager--cache-put (s3-manager--cache-key) nil nil 1 buckets))
   (s3-manager--set-status nil)
   (s3-manager--print-list)
   (s3-manager--update-header-line))
@@ -423,36 +530,70 @@ advance; TARGET wins when both are given."
   "Render a cached PAGE without touching the network."
   (setq s3-manager--entries (s3-manager-page-entries page)
         s3-manager--next-token (s3-manager-page-next-token page)
-        tabulated-list-entries (s3-manager-page-rows page))
+        s3-manager--pages (s3-manager-page-pages page)
+        tabulated-list-entries
+        (if s3-manager--bucket
+            (mapcar #'s3-manager--entry-row s3-manager--entries)
+          (s3-manager--bucket-rows (s3-manager-page-buckets page))))
   (s3-manager--set-status nil)
   (s3-manager--print-list)
   (s3-manager--update-header-line))
 
 (defun s3-manager--fetch-listing ()
   "Issue the request for whatever the current buffer is showing."
-  (let* ((origin (current-buffer))
-         (generation s3-manager--generation)
-         (objects s3-manager--bucket)
-         (context (if objects "list-objects-v2" "list-buckets")))
+  (if s3-manager--bucket
+      (s3-manager--fetch-pages s3-manager--pages nil nil)
     (s3-manager--aws-async
-     (if objects
-         (s3-manager--list-objects-args)
-       (s3-manager--s3api-args "list-buckets" nil))
+     (s3-manager--s3api-args "list-buckets" nil)
      :profile s3-manager--profile
-     :buffer origin
-     :generation generation
+     :buffer (current-buffer)
+     :generation s3-manager--generation
      :register t
-     :name (if objects "s3-objects" "s3-buckets")
-     :on-success (if objects
-                     #'s3-manager--render-objects
-                   #'s3-manager--render-buckets)
+     :name "s3-buckets"
+     :on-success #'s3-manager--render-buckets
      :on-error (lambda (err)
-                 ;; A failed listing must not leave another prefix's rows up.
-                 (when s3-manager--rows-stale
-                   (tabulated-list-print)
-                   (setq s3-manager--rows-stale nil))
-                 (s3-manager--set-status 'error)
-                 (s3-manager--report-error err context)))))
+                 (s3-manager--listing-failed err "list-buckets")))))
+
+(defun s3-manager--listing-failed (err context)
+  "Report ERR from the listing request named CONTEXT."
+  ;; A failed listing must not leave another prefix's rows up.
+  (when s3-manager--rows-stale
+    (tabulated-list-print)
+    (setq s3-manager--rows-stale nil))
+  (s3-manager--set-status 'error)
+  (s3-manager--report-error err context))
+
+(defun s3-manager--fetch-pages (total token append &optional pages)
+  "Fetch up to TOTAL pages of objects from TOKEN, then render them at once.
+With APPEND, add them to what is shown.  PAGES holds the entries of those
+already fetched, newest first."
+  (s3-manager--aws-async
+   (s3-manager--list-objects-args token)
+   :profile s3-manager--profile
+   :buffer (current-buffer)
+   ;; Every step is registered and guarded, so leaving stops the chain.
+   :generation s3-manager--generation
+   :register t
+   :name (if append "s3-objects-more" "s3-objects")
+   :on-success
+   (lambda (response)
+     (let* ((pages (cons (s3-manager--entries-from-listing response
+                                                           s3-manager--prefix)
+                         pages))
+            (done (length pages))
+            (next (alist-get 'NextContinuationToken response)))
+       ;; Not on a reload, which would hide the outcome of the write before it.
+       (when (and append (> total 1))
+         (message "S3: loaded %d of %d pages" done total))
+       (if (and next (< done total))
+           (s3-manager--fetch-pages total next append pages)
+         (s3-manager--render-pages pages next append))))
+   :on-error
+   (lambda (err)
+     ;; TOKEN resumes after the last good page.
+     (when pages
+       (s3-manager--render-pages pages token append))
+     (s3-manager--listing-failed err "list-objects-v2"))))
 
 (defun s3-manager--revert (&optional _ignore-auto _noconfirm _preserve-modes)
   "Re-fetch the listing.  The `revert-buffer-function' for this mode.
@@ -474,9 +615,10 @@ the bucket."
     (s3-manager--cache-invalidate (s3-manager--cache-key)))
   (s3-manager--reload))
 
-(defun s3-manager-load-more ()
-  "Fetch the next page of the current listing and append it."
-  (interactive)
+(defun s3-manager-load-more (&optional count)
+  "Fetch the next COUNT pages of the current listing and append them.
+COUNT is the numeric prefix argument; nil or below 1 means one page."
+  (interactive "p")
   (s3-manager--ensure-s3-buffer)
   (unless s3-manager--bucket
     (user-error "The bucket list is never paginated"))
@@ -487,24 +629,12 @@ the bucket."
                          (substitute-command-keys
                           "Listing failed; \\[s3-manager-refresh] retries")
                        "Listing is already complete")))
-  (let ((token s3-manager--next-token)
-        (origin (current-buffer)))
-    ;; Not `s3-manager--cancel': that advances the generation and there is
-    ;; nothing worth killing.  Reusing it stops a stale page appending to a
-    ;; newer listing.
-    (s3-manager--set-status 'loading)
-    (setq s3-manager--process
-          (s3-manager--aws-async
-           (s3-manager--list-objects-args token)
-           :profile s3-manager--profile
-           :buffer origin
-           :generation s3-manager--generation
-           :name "s3-objects-more"
-           :on-success (lambda (response)
-                         (s3-manager--render-objects response t))
-           :on-error (lambda (err)
-                       (s3-manager--set-status 'error)
-                       (s3-manager--report-error err "list-objects-v2"))))))
+  ;; Left over from a failed reload; `+' keeps point where it is.
+  (setq s3-manager--restore-target nil
+        s3-manager--restore-key nil)
+  ;; Not `s3-manager--cancel': there is nothing worth killing.
+  (s3-manager--set-status 'loading)
+  (s3-manager--fetch-pages (max 1 (or count 1)) s3-manager--next-token t))
 
 (defun s3-manager--bucket-buffer (profile &optional target)
   "Return a bucket-list buffer for PROFILE, with a fetch under way.
@@ -516,8 +646,9 @@ TARGET, when given, is the bucket name to put point on once it lands."
       (setq s3-manager--profile profile
             s3-manager--bucket nil
             s3-manager--prefix "")
-      (setq tabulated-list-format s3-manager--bucket-list-format
-            tabulated-list-sort-key '("Name" . nil))
+      (setq tabulated-list-format s3-manager--bucket-list-format)
+      (unless tabulated-list-sort-key
+        (setq tabulated-list-sort-key '("Name" . nil)))
       (tabulated-list-init-header)
       (s3-manager--reload target))
     buffer))
@@ -593,18 +724,18 @@ The timestamps are ISO-8601, so they order correctly as strings."
                     (s3-manager-entry-display-name entry))))))
 
 (defun s3-manager--goto-entry (id)
-  "Put point on the row whose id is `equal' to ID."
+  "Put point on the row whose id is `equal' to ID, else on the first entry."
   (goto-char (point-min))
   (let ((found nil))
     (while (and (not found) (not (eobp)))
       (if (equal id (tabulated-list-get-id))
           (setq found t)
         (forward-line 1)))
-    (unless found (goto-char (point-min)))))
+    (unless found (s3-manager--goto-first-entry))))
 
 (defun s3-manager--goto-key (key)
   "Put point on the row whose entry has KEY, or leave point alone.
-No `point-min' fallback, unlike `s3-manager--goto-entry': a key absent
+No first-entry fallback, unlike `s3-manager--goto-entry': a key absent
 from a truncated listing is ordinary, and jumping to the top is worse."
   (let ((found nil))
     (save-excursion
@@ -620,22 +751,29 @@ from a truncated listing is ordinary, and jumping to the top is worse."
 
 (defun s3-manager--render-objects (response &optional append)
   "Render a `list-objects-v2' RESPONSE into the current buffer.
-With APPEND, add to what is already shown instead of replacing it, which
-is how `s3-manager-load-more' extends a truncated listing."
-  (let ((new (s3-manager--entries-from-listing response s3-manager--prefix)))
-    (setq s3-manager--entries (if append
-                                  (append s3-manager--entries new)
-                                new)
-          ;; S3's own cursor, present exactly when IsTruncated is true.
-          s3-manager--next-token (alist-get 'NextContinuationToken response)))
+With APPEND, add to what is already shown instead of replacing it."
+  (s3-manager--render-pages
+   (list (s3-manager--entries-from-listing response s3-manager--prefix))
+   ;; S3's own cursor, present exactly when IsTruncated is true.
+   (alist-get 'NextContinuationToken response)
+   append))
+
+(defun s3-manager--render-pages (pages token append)
+  "Show PAGES, lists of entries newest first, with TOKEN to resume from.
+With APPEND, add them to what is already shown."
+  (let* ((count (length pages))
+         (new (mapcan #'identity (reverse pages))))
+    (setq s3-manager--entries (if append (append s3-manager--entries new) new)
+          s3-manager--pages (if append (+ s3-manager--pages count) count)
+          s3-manager--next-token token))
   (setq tabulated-list-entries
         (mapcar #'s3-manager--entry-row s3-manager--entries))
   ;; Token included, so returning to a partly-loaded prefix resumes rather
   ;; than starting over.
   (s3-manager--cache-put (s3-manager--cache-key)
-                         tabulated-list-entries
                          s3-manager--entries
-                         s3-manager--next-token)
+                         s3-manager--next-token
+                         s3-manager--pages)
   (s3-manager--set-status nil)
   (s3-manager--print-list)
   (s3-manager--update-header-line))
@@ -706,11 +844,10 @@ Without a count it does not go to line 1, which is what makes
 the buffer with no entry behind them, and every command in this map
 refuses such a row."
   (interactive "P")
-  (goto-char (point-min))
-  (if count
-      (forward-line (1- (prefix-numeric-value count)))
-    (while (and (not (eobp)) (null (tabulated-list-get-id)))
-      (forward-line 1))))
+  (if (null count)
+      (s3-manager--goto-first-entry)
+    (goto-char (point-min))
+    (forward-line (1- (prefix-numeric-value count)))))
 
 (defun s3-manager-up ()
   "Move to the parent prefix, or back to the bucket list."
@@ -803,6 +940,7 @@ would leave invisible ones that `x' would still act on."
     ;; The buffer is not erased: old rows stay readable while loading.
     (setq s3-manager--entries nil
           s3-manager--next-token nil
+          s3-manager--pages 1
           tabulated-list-entries nil
           s3-manager--rows-stale t))
   (setq s3-manager--prefix prefix))

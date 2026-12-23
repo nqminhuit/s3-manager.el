@@ -82,6 +82,11 @@ Bounds what a deep tree walk can retain.  Nothing expires on a timer;
 this only decides what is dropped when the cap is reached."
   :type 'integer)
 
+(defcustom s3-manager-cache-max-rows 100000
+  "Maximum number of rows held in the cache, over all listings.
+The oldest listings are dropped first; the newest is kept whatever its size."
+  :type 'integer)
+
 (defcustom s3-manager-timeout 120
   "Seconds before a listing or other metadata call is abandoned.
 Set to nil to wait indefinitely.  Transfers use
@@ -319,6 +324,9 @@ The source of truth; `tabulated-list-entries' is derived from it.")
 
 (defvar-local s3-manager--next-token nil
   "Opaque continuation token for the next page, or nil when complete.")
+
+(defvar-local s3-manager--pages 1
+  "Number of pages this listing has loaded, which a reload fetches again.")
 
 (defvar-local s3-manager--rows-stale nil
   "Non-nil while the rows on screen belong to a prefix the buffer has left.")

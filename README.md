@@ -47,7 +47,7 @@ From GitHub:
 |-----|--------|
 | `RET` | enter a bucket or prefix; open a small object read-only |
 | `^` | up one level |
-| `+` | fetch the next page of a truncated listing |
+| `+` | fetch the next page of a truncated listing; `C-u 10 +` fetches ten |
 | `M-+` | create a folder, including nested folders |
 | `g r` / `C-u g r` | refresh; with `C-u`, drop every cached listing for the bucket |
 | `g g` / `5 g g` | first row of the listing / line 5 |
@@ -253,6 +253,7 @@ Or from Emacs, with `s3-manager-endpoint-alist` / `s3-manager-endpoint-url`.
 | `s3-manager-timeout` | `120` | seconds before a listing is abandoned |
 | `s3-manager-transfer-timeout` | `nil` | same for transfers; `nil` waits |
 | `s3-manager-cache-max-entries` | `200` | cached listings retained |
+| `s3-manager-cache-max-rows` | `100000` | cached rows retained over all listings; the newest listing is always kept |
 | `s3-manager-display-errors` | `t` | show the error report, not just record it |
 | `s3-manager-upload-follow-symlinks` | `t` | follow links on recursive upload |
 | `s3-manager-endpoint-alist` | `nil` | per-profile endpoint override |
@@ -260,6 +261,8 @@ Or from Emacs, with `s3-manager-endpoint-alist` / `s3-manager-endpoint-url`.
 
 Listings are cached per `(profile, endpoint, bucket, prefix)`; nothing expires
 on a timer, since `g` is one keystroke.
+
+A refresh, including the one after a delete, copy or upload, fetches as many pages as you had loaded with `+`, and each window stays on its row.
 
 ## Not included
 
