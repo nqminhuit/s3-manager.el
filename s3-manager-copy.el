@@ -333,7 +333,7 @@ carried across before success is announced."
               (let ((profile (s3-manager-job-profile job))
                     (bucket (s3-manager-job-source-bucket job))
                     (key (s3-manager-job-source-key job)))
-		(if (s3-manager-job-recursive job)
+                (if (s3-manager-job-recursive job)
                     (s3-manager--forget-marks-beneath profile bucket key)
                   (s3-manager--forget-marks
                    profile bucket (s3-manager--parent-prefix key)
