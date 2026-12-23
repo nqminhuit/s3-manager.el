@@ -2978,6 +2978,235 @@ by `x', which would delete objects the user cannot see."
     (should (zerop (hash-table-count s3-manager--marks)))))
 
 
+(defmacro s3-manager-test--in-listing (fixture &rest body)
+  "Run BODY in an object listing rendered from the FIXTURE file."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (s3-manager-mode)
+     (setq s3-manager--profile "production"
+           s3-manager--bucket "media"
+           s3-manager--prefix "")
+     (setq tabulated-list-format s3-manager--object-list-format)
+     (tabulated-list-init-header)
+     (let ((s3-manager--cache (make-hash-table :test #'equal)))
+       (s3-manager--render-objects (s3-manager-test--json ,fixture)))
+     ,@body))
+
+(defun s3-manager-test--printed-keys ()
+  "Return the key of every entry row printed in this buffer, top to bottom."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((keys nil))
+      (while (not (eobp))
+        (let ((id (tabulated-list-get-id)))
+          (when (s3-manager-entry-p id)
+            (push (s3-manager-entry-key id) keys)))
+        (forward-line 1))
+      (nreverse keys))))
+
+(defun s3-manager-test--tags ()
+  "Return (KEY . MARK) for every entry row, MARK being its padding column."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((tags nil))
+      (while (not (eobp))
+        (let ((id (tabulated-list-get-id)))
+          (when (s3-manager-entry-p id)
+            (push (cons (s3-manager-entry-key id)
+                        (buffer-substring-no-properties
+                         (line-beginning-position)
+                         (1+ (line-beginning-position))))
+                  tags)))
+        (forward-line 1))
+      (nreverse tags))))
+
+(defun s3-manager-test--tagged ()
+  "Return (KEY . MARK) for each row carrying a mark, sorted by key."
+  (sort (seq-remove (lambda (tag) (equal (cdr tag) " "))
+                    (s3-manager-test--tags))
+        (lambda (a b) (string< (car a) (car b)))))
+
+(defun s3-manager-test--check-marks-after (repaint)
+  "Flag a.txt, mark b.txt, call REPAINT, then check tags and the deletion.
+Execution must delete exactly the flagged key."
+  (let ((argv-file (make-temp-file "s3-del-argv")))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager-test--goto-key "a.txt")
+          (s3-manager-mark-delete)
+          (s3-manager-test--goto-key "b.txt")
+          (s3-manager-mark)
+          (funcall repaint)
+          (should (equal (s3-manager-test--tagged)
+                         (list (cons "a.txt" (string s3-manager--delete-char))
+                               (cons "b.txt" (string s3-manager--mark-char)))))
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+                    ((symbol-function 'message) #'ignore))
+            (s3-manager-test--with-fake-aws
+                (:stdout (s3-manager-test--fixture "delete-objects-ok.json")
+                 :argv-file argv-file)
+              (s3-manager-execute)
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (zerop (hash-table-count s3-manager--marks)))))
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (seq-find (lambda (r) (member "delete-objects" r))
+                                   (s3-manager-test--argv-records argv-file)))))
+              ;; Let the refresh that follows the delete spawn in this env.
+              (s3-manager-test--wait #'ignore 0.3)))
+          (let ((delete (seq-find (lambda (r) (member "delete-objects" r))
+                                  (s3-manager-test--argv-records argv-file))))
+            (should (equal (cadr (member "--delete" delete))
+                           "{\"Objects\":[{\"Key\":\"a.txt\"}]}"))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-failed-listing-shows-no-parent-rows ()
+  "A directory whose listing fails must not leave its parent's rows actionable."
+  (let ((argv-file (make-temp-file "s3-rows-argv")))
+    (unwind-protect
+        (s3-manager-test--with-fresh-error-buffer
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws
+                  (:exit 254 :stderr "An error occurred (AccessDenied) when calling the ListObjectsV2 operation: Access Denied"
+                   :argv-file argv-file)
+                (s3-manager-open)
+                (should (s3-manager-test--wait
+                         (lambda () (eq s3-manager--status 'error))))
+                (should-not (s3-manager-test--printed-keys))
+                (should-error (s3-manager-execute) :type 'user-error)))
+            (should-not (seq-find (lambda (r) (member "delete-objects" r))
+                                  (s3-manager-test--argv-records argv-file)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-rows-of-a-loading-prefix-are-not-actionable ()
+  "While a directory loads, the old rows stay readable but nothing may act on them."
+  (let ((argv-file (make-temp-file "s3-rows-argv")))
+    (unwind-protect
+        (s3-manager-test--in-object-buffer
+          (let ((readme (seq-find (lambda (e) (equal (s3-manager-entry-key e) "README.md"))
+                                  s3-manager--entries)))
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws
+                  (:stdout (s3-manager-test--fixture "list-objects-empty.json")
+                   :delay "1" :argv-file argv-file)
+                (s3-manager-open)
+                (should (eq s3-manager--status 'loading))
+                (should (member "README.md" (s3-manager-test--printed-keys)))
+                (s3-manager--goto-entry readme)
+                (dolist (command '(s3-manager-mark s3-manager-mark-delete
+                                   s3-manager-delete s3-manager-open))
+                  (should (equal (cadr (should-error (funcall command)
+                                                     :type 'user-error))
+                                 "Still loading")))
+                (should (s3-manager-test--wait
+                         (lambda () (not (eq s3-manager--status 'loading)))))))
+            (should-not (seq-find (lambda (r) (member "delete-objects" r))
+                                  (s3-manager-test--argv-records argv-file)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-load-more-waits-for-a-prefix-and-its-failure ()
+  "The parent's next page is never fetched while a directory opened from it runs."
+  (let ((argv-file (make-temp-file "s3-rows-argv")))
+    (unwind-protect
+        (s3-manager-test--in-listing "list-objects-truncated-with-prefix.json"
+          (s3-manager-test--goto-directory)
+          (s3-manager-test--with-fresh-error-buffer
+            (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws
+                  (:exit 254 :stderr "boom" :delay "0.5" :argv-file argv-file)
+                (s3-manager-open)
+                (should (equal (cadr (should-error (s3-manager-load-more)
+                                                   :type 'user-error))
+                               "Still loading"))
+                (should (s3-manager-test--wait
+                         (lambda () (eq s3-manager--status 'error))))
+                (should (string-match-p
+                         "Listing failed"
+                         (cadr (should-error (s3-manager-load-more)
+                                             :type 'user-error))))))
+            (should-not (seq-find (lambda (r) (member "tok-1" r))
+                                  (s3-manager-test--argv-records argv-file)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-failed-refresh-keeps-its-rows-actionable ()
+  "A failed re-read of the prefix on screen keeps its rows, and they still mark."
+  (s3-manager-test--with-fresh-error-buffer
+    (s3-manager-test--in-object-buffer
+      (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                ((symbol-function 'message) #'ignore))
+        (s3-manager-test--with-fake-aws (:exit 254 :stderr "boom")
+          (s3-manager-refresh)
+          (should (s3-manager-test--wait
+                   (lambda () (eq s3-manager--status 'error))))
+          (should (member "README.md" (s3-manager-test--printed-keys)))
+          (s3-manager-test--goto-key "README.md")
+          (s3-manager-mark-delete)
+          (should (equal (s3-manager--marked-keys) '("README.md"))))))))
+
+(ert-deftest s3-manager-test-failed-load-more-keeps-its-token ()
+  "A failed next-page request keeps its token, so pressing again asks for the same page."
+  (let ((argv-file (make-temp-file "s3-more-argv")))
+    (unwind-protect
+        (s3-manager-test--in-listing "list-objects-truncated-with-prefix.json"
+          (s3-manager-test--with-fresh-error-buffer
+            (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws
+                  (:exit 254 :stderr "boom" :argv-file argv-file)
+                (s3-manager-load-more)
+                (should (s3-manager-test--wait
+                         (lambda () (eq s3-manager--status 'error)))))
+              (s3-manager-test--with-fake-aws
+                  (:stdout (s3-manager-test--fixture "list-objects-root.json")
+                   :argv-file argv-file)
+                (s3-manager-load-more)
+                (should (s3-manager-test--wait
+                         (lambda () (null s3-manager--status))))))
+            (should (equal (mapcar (lambda (r) (cadr (member "--continuation-token" r)))
+                                   (s3-manager-test--argv-records argv-file))
+                           '("tok-1" "tok-1")))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-marks-follow-their-rows-through-a-sort ()
+  "Sorting by Size, then reversing, repaints every row; each tag stays on its own object."
+  (s3-manager-test--check-marks-after
+   (lambda ()
+     (tabulated-list-sort 0)
+     (tabulated-list-sort 0))))
+
+(ert-deftest s3-manager-test-marks-follow-their-rows-through-a-widen ()
+  "Widening a column repaints every row; each tag stays on its own object."
+  (s3-manager-test--check-marks-after
+   (lambda ()
+     (tabulated-list-sort 0)
+     (s3-manager-test--goto-key "a.txt")
+     (move-to-column 4)
+     (tabulated-list-widen-current-column 2))))
+
+(ert-deftest s3-manager-test-unmarking-then-sorting-leaves-no-tag ()
+  "Once every mark is removed, a re-sort leaves no tag on any row."
+  (s3-manager-test--in-many-buffer
+    (s3-manager-test--goto-key "a.txt")
+    (s3-manager-mark-delete)
+    (s3-manager-test--goto-key "b.txt")
+    (s3-manager-mark)
+    (s3-manager-test--goto-key "a.txt")
+    (s3-manager-unmark)
+    (s3-manager-test--goto-key "b.txt")
+    (s3-manager-unmark)
+    (tabulated-list-sort 0)
+    (should (zerop (hash-table-count s3-manager--marks)))
+    (should-not (s3-manager-test--tagged))
+    (should (equal (seq-uniq (mapcar #'cdr (s3-manager-test--tags)))
+                   '(" ")))))
+
+
 ;;;; Deletion
 
 (ert-deftest s3-manager-test-delete-payload ()
@@ -3026,6 +3255,57 @@ by `x', which would delete objects the user cannot see."
       (should-error (s3-manager-execute) :type 'user-error))
     ;; The marks are still there, so the user can reconsider.
     (should (= 1 (length (s3-manager--marked-keys))))))
+
+(ert-deftest s3-manager-test-delete-prompt-says-what-it-destroys ()
+  "The delete question gives the count, the listing and the names it will delete."
+  (let ((asked nil))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (setq asked p) nil))
+              ((symbol-function 'message) #'ignore))
+      (s3-manager-test--in-many-buffer
+        (s3-manager-test--goto-key "a.txt")
+        (s3-manager-mark-delete)
+        (should-error (s3-manager-execute) :type 'user-error)
+        (should (string-match-p
+                 (regexp-quote "Delete 1 object from s3://media/ (a.txt)? ") asked))
+        (s3-manager-test--goto-key "b.txt")
+        (s3-manager-mark-delete)
+        (should-error (s3-manager-execute) :type 'user-error)
+        (should (string-match-p
+                 (regexp-quote "Delete 2 objects from s3://media/ (a.txt, b.txt)? ") asked))))))
+
+(ert-deftest s3-manager-test-delete-prompt-names-three-then-an-ellipsis ()
+  "Four flagged objects name three of them and say there are more."
+  (let ((asked nil))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (setq asked p) nil))
+              ((symbol-function 'message) #'ignore))
+      (s3-manager-test--in-listing "list-objects-four.json"
+        (dolist (key '("a.txt" "b.txt" "c.txt" "d.txt"))
+          (s3-manager-test--goto-key key)
+          (s3-manager-mark-delete))
+        (should-error (s3-manager-execute) :type 'user-error)
+        (should (string-match-p
+                 (regexp-quote "Delete 4 objects from s3://media/ (a.txt, b.txt, c.txt, …)? ")
+                 asked))))))
+
+(ert-deftest s3-manager-test-delete-refuses-when-only-general-marks-exist ()
+  "A general mark is not a flag, so x says nothing is flagged and deletes nothing."
+  (let ((argv-file (make-temp-file "s3-del-argv"))
+        (asked nil))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager-test--goto-key "a.txt")
+          (s3-manager-mark)
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (setq asked p) t))
+                    ((symbol-function 'message) #'ignore))
+            (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+              (should (string-match-p
+                       "Nothing flagged"
+                       (cadr (should-error (s3-manager-execute)
+                                           :type 'user-error))))))
+          (should-not asked)
+          (should-not (s3-manager-test--argv-records argv-file)))
+      (delete-file argv-file))))
+
 
 (ert-deftest s3-manager-test-partial-delete-is-not-reported-as-success ()
   "`delete-objects' exits 0 even when individual keys fail.
@@ -3550,7 +3830,7 @@ cannot see -- which is why the rule is the window layout, not
                   (s3-manager-test--mark-all)
                   (cl-letf (((symbol-function 's3-manager--dired-target)
                              (lambda () s3-buffer))
-                            ((symbol-function 'y-or-n-p)
+                            ((symbol-function 'yes-or-no-p)
                              (lambda (p) (setq asked p) t))
                             ((symbol-function 'message) #'ignore))
                     (s3-manager-test--with-fake-aws
@@ -3588,7 +3868,7 @@ cannot see -- which is why the rule is the window layout, not
             (s3-manager-test--mark-all)
             (cl-letf (((symbol-function 's3-manager--dired-target)
                        (lambda () s3-buffer))
-                      ((symbol-function 'y-or-n-p)
+                      ((symbol-function 'yes-or-no-p)
                        (lambda (p) (setq asked p) nil))
                       ((symbol-function 'message) #'ignore))
               (s3-manager-test--with-fake-aws
@@ -3610,7 +3890,7 @@ cannot see -- which is why the rule is the window layout, not
             (s3-manager-test--mark-all)
             (cl-letf (((symbol-function 's3-manager--dired-target)
                        (lambda () s3-buffer))
-                      ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                      ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
                       ((symbol-function 's3-manager--after-upload)
                        (lambda (&rest _) (setq refreshes (1+ refreshes))))
                       ((symbol-function 'message) #'ignore))
@@ -3634,7 +3914,7 @@ cannot see -- which is why the rule is the window layout, not
             (s3-manager-test--mark-all)
             (cl-letf (((symbol-function 's3-manager--dired-target)
                        (lambda () s3-buffer))
-                      ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                      ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
                       ((symbol-function 'display-buffer) #'ignore)
                       ((symbol-function 'message)
                        (lambda (fmt &rest args)
@@ -3656,8 +3936,6 @@ cannot see -- which is why the rule is the window layout, not
                       said))))
 
 
-;;;; Upload
-
 (defconst s3-manager-test--head-404
   (concat "An error occurred (404) when calling the HeadObject operation:"
           " Not Found")
@@ -3674,6 +3952,81 @@ cannot see -- which is why the rule is the window layout, not
   `(let ((,var (make-temp-file "s3-upload" nil ".txt" "payload\n")))
      (unwind-protect (progn ,@body)
        (when (file-exists-p ,var) (delete-file ,var)))))
+
+(defun s3-manager-test--dired-upload-question (prepare)
+  "Return the question a dired upload asks about the files PREPARE marks.
+PREPARE runs in the Dired buffer, over a directory holding a.txt and b.txt."
+  (let ((question nil))
+    (s3-manager-test--with-dired buffer '("a.txt" "b.txt")
+      (funcall prepare)
+      (s3-manager-test--in-object-buffer
+        (let ((s3-buffer (current-buffer)))
+          (with-current-buffer buffer
+            (cl-letf (((symbol-function 's3-manager--dired-target)
+                       (lambda () s3-buffer))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (p) (setq question p) nil))
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws
+                  (:stdout "" :head-exit 254 :head-stderr s3-manager-test--head-404)
+                (s3-manager-dired-upload)
+                (s3-manager-test--wait (lambda () question))))))))
+    question))
+
+(ert-deftest s3-manager-test-dired-upload-asks-a-typed-question ()
+  "A batch of plain files is confirmed by a typed answer, never a single key."
+  (skip-unless (require 'dired nil t))
+  (let ((argv-file (make-temp-file "s3-dired-argv"))
+        (typed nil)
+        (quick nil))
+    (unwind-protect
+        (s3-manager-test--with-dired buffer '("a.txt" "b.txt")
+          (s3-manager-test--in-object-buffer
+            (setq s3-manager--prefix "docs/")
+            (let ((s3-buffer (current-buffer)))
+              (with-current-buffer buffer
+                (s3-manager-test--mark-all)
+                (cl-letf (((symbol-function 's3-manager--dired-target)
+                           (lambda () s3-buffer))
+                          ((symbol-function 'y-or-n-p)
+                           (lambda (p) (push p quick) t))
+                          ((symbol-function 'yes-or-no-p)
+                           (lambda (p) (setq typed p) t))
+                          ((symbol-function 'message) #'ignore))
+                  (s3-manager-test--with-fake-aws
+                      (:stdout "" :argv-file argv-file
+                       :head-exit 254 :head-stderr s3-manager-test--head-404)
+                    (s3-manager-dired-upload)
+                    (should (s3-manager-test--wait
+                             (lambda ()
+                               (= 2 (length (s3-manager-test--cp-records
+                                             argv-file))))))
+                    (s3-manager-test--wait #'ignore 0.3))))))
+          (should (string-match-p "Upload 2 files to s3://media/docs/" typed))
+          (should-not quick))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-dired-upload-question-counts-what-it-uploads ()
+  "The question counts files and directories, and names the unchecked part only with a directory."
+  (skip-unless (require 'dired nil t))
+  (let ((mixed (s3-manager-test--dired-upload-question
+                (lambda ()
+                  (make-directory (expand-file-name "sub" default-directory))
+                  (write-region "x\n" nil
+                                (expand-file-name "sub/inner.txt" default-directory)
+                                nil 'silent)
+                  (revert-buffer)
+                  (goto-char (point-min))
+                  (dired-mark-files-regexp "\\`\\(a\\.txt\\|sub\\)\\'"))))
+        (plain (s3-manager-test--dired-upload-question
+                #'s3-manager-test--mark-all)))
+    (should (string-match-p "Upload 1 file and 1 directory to s3://media/" mixed))
+    (should (string-match-p "under directories unchecked" mixed))
+    (should (string-match-p "Upload 2 files to s3://media/" plain))
+    (should-not (string-match-p "unchecked" plain))))
+
+
+;;;; Upload
 
 (ert-deftest s3-manager-test-upload-key-name-derivation ()
   "The key is the source's leaf, and an unusable name is refused.
@@ -3763,7 +4116,7 @@ transfer is `s3', where they mean partial success."
 (ert-deftest s3-manager-test-upload-confirms-before-overwriting ()
   "An existing key must be named, with its size and date, before it goes."
   (let ((prompt nil))
-    (cl-letf (((symbol-function 'y-or-n-p)
+    (cl-letf (((symbol-function 'yes-or-no-p)
                (lambda (p) (setq prompt p) nil)))
       (should-error
        (s3-manager--confirm-overwrite
@@ -3773,9 +4126,37 @@ transfer is `s3', where they mean partial success."
     (should (string-match-p "12 MiB" prompt))
     (should (string-match-p "2026-09-01" prompt))))
 
+(ert-deftest s3-manager-test-single-overwrite-asks-a-typed-question ()
+  "An existing key is confirmed by a typed answer, even though the probe answers late."
+  (let ((argv-file (make-temp-file "s3-up-argv"))
+        (typed nil)
+        (quick nil))
+    (unwind-protect
+        (progn
+          (s3-manager-test--with-upload-source source
+            (s3-manager-test--in-object-buffer
+              (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) source))
+                        ((symbol-function 'y-or-n-p) (lambda (p) (push p quick) t))
+                        ((symbol-function 'yes-or-no-p) (lambda (p) (setq typed p) nil))
+                        ((symbol-function 'display-buffer) #'ignore)
+                        ((symbol-function 'message) #'ignore))
+                (s3-manager-test--with-fake-aws
+                    (:stdout "" :argv-file argv-file :head-exit 0
+                     :head-stdout (json-serialize
+                                   '((ContentLength . 10)
+                                     (LastModified . "2026-09-01T00:00:00+00:00"))))
+                  (s3-manager-upload)
+                  (should (s3-manager-test--wait (lambda () typed)))
+                  (s3-manager-test--wait #'ignore 0.3)))))
+          (should (string-match-p "Overwrite\\?" typed))
+          (should-not quick)
+          (should-not (s3-manager-test--cp-records argv-file)))
+      (delete-file argv-file))))
+
+
 (ert-deftest s3-manager-test-confirm-overwrite-names-the-operation ()
   "Copy and move must not report themselves as an aborted upload."
-  (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) nil)))
+  (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil)))
     (should-error (s3-manager--confirm-overwrite
                    (s3-manager-test--json "head-object.json") "s3://b/k")
                   :type 'user-error)
@@ -3878,7 +4259,7 @@ overwrite."
         (s3-manager-test--in-object-buffer
           (cl-letf (((symbol-function 'read-file-name)
                      (lambda (&rest _) source))
-                    ((symbol-function 'y-or-n-p)
+                    ((symbol-function 'yes-or-no-p)
                      (lambda (p) (setq asked p) nil))
                     ((symbol-function 'display-buffer) #'ignore)
                     ((symbol-function 'message) #'ignore))
@@ -4084,7 +4465,7 @@ its own and the only thing captured is the hop under test."
       (s3-manager-test--in-object-buffer
         (cl-letf (((symbol-function 'read-file-name)
                    (lambda (&rest _) source))
-                  ((symbol-function 'y-or-n-p)
+                  ((symbol-function 'yes-or-no-p)
                    (lambda (&rest _) (setq prompted t) nil))
                   ((symbol-function 'run-at-time)
                    (lambda (delay _repeat fn &rest _)
@@ -4995,6 +5376,65 @@ changed, personal configuration would silently stop taking effect."
     (setq s3-manager--profile "production" s3-manager--bucket nil)
     (should-error (s3-manager-copy-to) :type 'user-error)))
 
+(ert-deftest s3-manager-test-single-copy-unverified-asks-a-typed-question ()
+  "When the existence check is refused, a copy is confirmed by a typed answer only."
+  (dolist (answer '(nil t))
+    (let ((argv-file (make-temp-file "s3-copy-argv"))
+          (asked nil)
+          (quick nil))
+      (unwind-protect
+          (progn
+            (s3-manager-test--in-object-buffer
+              (s3-manager-test--goto-object)
+              (s3-manager-test--copying-to "s3://backup/README.md"
+                (cl-letf (((symbol-function 'yes-or-no-p)
+                           (lambda (p) (push p asked) answer))
+                          ((symbol-function 'y-or-n-p)
+                           (lambda (p) (push p quick) t))
+                          ((symbol-function 'message) #'ignore))
+                  (s3-manager-test--with-fake-aws
+                      (:stdout "" :argv-file argv-file
+                       :head-exit 254 :head-stderr s3-manager-test--head-403)
+                    (s3-manager-copy-to)
+                    (should (s3-manager-test--wait (lambda () asked)))
+                    (when answer
+                      (should (s3-manager-test--wait
+                               (lambda () (s3-manager-test--cp-records argv-file)))))
+                    (s3-manager-test--wait #'ignore 0.3)))))
+            (should (string-match-p "anyway" (car asked)))
+            (should-not quick)
+            (should (= (if answer 1 0)
+                       (length (s3-manager-test--cp-records argv-file)))))
+        (delete-file argv-file)))))
+
+
+(ert-deftest s3-manager-test-recursive-questions-say-what-is-unchecked ()
+  "Each unbounded form says it does not check overwrites; a move also says it deletes."
+  (let ((questions nil))
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (p) (push p questions) nil))
+              ((symbol-function 'y-or-n-p)
+               (lambda (_) (error "A recursive question must be typed")))
+              ((symbol-function 'message) #'ignore))
+      (s3-manager-test--with-upload-tree tree
+        (s3-manager-test--in-object-buffer
+          (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) tree)))
+            (should-error (s3-manager-upload) :type 'user-error))))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-directory)
+        (s3-manager-test--copying-to "s3://media/backup/images/"
+          (should-error (s3-manager-copy-to) :type 'user-error)))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-directory)
+        (s3-manager-test--copying-to "s3://media/archive/"
+          (should-error (s3-manager-rename) :type 'user-error))))
+    (should (= 3 (seq-count (lambda (q)
+                              (string-match-p "replacing existing objects unchecked" q))
+                            questions)))
+    (should (= 1 (seq-count (lambda (q) (string-match-p "deleting the originals" q))
+                            questions)))))
+
+
 (ert-deftest s3-manager-test-after-copy-refreshes-every-ancestor ()
   "A new key can bring several prefix rows into existence at once."
   (let ((s3-manager--cache (make-hash-table :test #'equal))
@@ -5734,7 +6174,8 @@ ANSWER is one of ?r, ?c or ?q.  Records the prompt in `offered'."
 
 (ert-deftest s3-manager-test-recursive-download-always-offers ()
   "Nothing here knows how much sits under a prefix, so it always asks."
-  (let ((argv-file (make-temp-file "s3-offer-argv")))
+  (let ((argv-file (make-temp-file "s3-offer-argv"))
+        (empty (make-temp-file "s3-empty" t)))
     (unwind-protect
         (s3-manager-test--in-object-buffer
           (s3-manager-test--goto-directory)
@@ -5743,11 +6184,154 @@ ANSWER is one of ?r, ?c or ?q.  Records the prompt in `offered'."
               ;; A threshold far above anything, and it asks regardless.
               (let ((s3-manager-large-transfer-size (* 1024 1024 1024 1024)))
                 (cl-letf (((symbol-function 'read-directory-name)
-                           (lambda (&rest _) temporary-file-directory)))
+                           (lambda (&rest _) empty)))
                   (s3-manager-get-recursive)
                   (s3-manager-test--wait-for-argv argv-file 1))))
             (should (string-match-p "recursive, size unknown" offered))))
-      (delete-file argv-file))))
+      (delete-file argv-file)
+      (delete-directory empty))))
+
+(ert-deftest s3-manager-test-recursive-download-names-a-non-empty-destination ()
+  "Refusing the question leaves the destination's files alone and runs nothing."
+  (let ((argv-file (make-temp-file "s3-getr-argv"))
+        (destination (file-name-as-directory (make-temp-file "s3dlr" t)))
+        (question nil))
+    (unwind-protect
+        (progn
+          (write-region "local\n" nil (expand-file-name "README.md" destination)
+                        nil 'silent)
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'read-directory-name)
+                       (lambda (&rest _) destination))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (p) (setq question p) nil))
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+                (should-error (s3-manager-get-recursive) :type 'user-error))))
+          (should (string-match-p
+                   (regexp-quote (file-name-nondirectory
+                                  (directory-file-name destination)))
+                   question))
+          (should-not (s3-manager-test--argv-records argv-file))
+          (should (equal "local\n"
+                         (with-temp-buffer
+                           (insert-file-contents
+                            (expand-file-name "README.md" destination))
+                           (buffer-string)))))
+      (delete-file argv-file)
+      (delete-directory destination t))))
+
+(ert-deftest s3-manager-test-recursive-download-runs-once-confirmed ()
+  "A yes to the replacement question runs the one recursive copy."
+  (let ((argv-file (make-temp-file "s3-getr-argv"))
+        (destination (file-name-as-directory (make-temp-file "s3dlr" t))))
+    (unwind-protect
+        (progn
+          (write-region "local\n" nil (expand-file-name "README.md" destination)
+                        nil 'silent)
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'read-directory-name)
+                       (lambda (&rest _) destination))
+                      ((symbol-function 'yes-or-no-p) (lambda (_) t))
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+                (s3-manager-get-recursive)
+                (let ((records (s3-manager-test--wait-for-argv argv-file 1)))
+                  (should (= 1 (length records)))
+                  (should (member "--recursive" (car records)))
+                  (should (member "cp" (car records))))
+                (should (s3-manager-test--wait
+                         (lambda () (zerop s3-manager--transfers))))))))
+      (delete-file argv-file)
+      (delete-directory destination t))))
+
+(ert-deftest s3-manager-test-recursive-download-handed-over-asks-nothing-more ()
+  "Handing the command over runs nothing here, so nothing here asks to replace."
+  (let ((argv-file (make-temp-file "s3-getr-argv"))
+        (destination (file-name-as-directory (make-temp-file "s3dlr" t)))
+        (replace-asked nil))
+    (unwind-protect
+        (progn
+          (write-region "local\n" nil (expand-file-name "README.md" destination)
+                        nil 'silent)
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (s3-manager-test--answering-offer ?c
+              (cl-letf (((symbol-function 'read-directory-name)
+                         (lambda (&rest _) destination))
+                        ((symbol-function 'yes-or-no-p)
+                         (lambda (p) (setq replace-asked p) t))
+                        ((symbol-function 'y-or-n-p)
+                         (lambda (p) (setq replace-asked p) t))
+                        ((symbol-function 'display-buffer) #'ignore)
+                        ((symbol-function 'message) #'ignore))
+                (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+                  (let ((s3-manager-large-transfer-size 100))
+                    (s3-manager-get-recursive))))
+              (should (string-match-p "recursive" offered))))
+          (should-not replace-asked)
+          (should-not (s3-manager-test--argv-records argv-file))
+          (should (equal "local\n"
+                         (with-temp-buffer
+                           (insert-file-contents
+                            (expand-file-name "README.md" destination))
+                           (buffer-string)))))
+      (delete-file argv-file)
+      (delete-directory destination t))))
+
+(ert-deftest s3-manager-test-recursive-download-into-empty-asks-nothing ()
+  "An empty destination replaces nothing, so neither question is asked."
+  (let ((argv-file (make-temp-file "s3-getr-argv"))
+        (destination (file-name-as-directory (make-temp-file "s3dlr" t)))
+        (asked nil))
+    (unwind-protect
+        (progn
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'read-directory-name)
+                       (lambda (&rest _) destination))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (p) (push p asked) t))
+                      ((symbol-function 'y-or-n-p)
+                       (lambda (p) (push p asked) t))
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+                (s3-manager-get-recursive)
+                (let ((records (s3-manager-test--wait-for-argv argv-file 1)))
+                  (should (= 1 (length records)))
+                  (should (member "--recursive" (car records)))))))
+          (should-not asked))
+      (delete-file argv-file)
+      (delete-directory destination t))))
+
+(ert-deftest s3-manager-test-recursive-download-creates-nothing-when-declined ()
+  "A missing destination is created only after a yes to its own question."
+  (let* ((base (file-name-as-directory (make-temp-file "s3dlbase" t)))
+         (destination (concat base "new/"))
+         (argv-file (make-temp-file "s3-getr-argv"))
+         (asked nil))
+    (unwind-protect
+        (progn
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'read-directory-name)
+                       (lambda (&rest _) destination))
+                      ((symbol-function 'y-or-n-p)
+                       (lambda (p) (push p asked) nil))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (p) (push p asked) t))
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+                (should-error (s3-manager-get-recursive) :type 'user-error))))
+          (should (= 1 (length asked)))
+          (should (string-match-p "Create .*new/" (car asked)))
+          (should-not (file-exists-p destination))
+          (should-not (s3-manager-test--argv-records argv-file)))
+      (delete-file argv-file)
+      (delete-directory base t))))
+
 
 (ert-deftest s3-manager-test-a-recursive-upload-does-not-ask-twice ()
   "It already demands a typed `yes'; two questions for one action is worse.
@@ -5859,7 +6443,7 @@ never started -- the batch would stall with no summary."
             (s3-manager-test--mark-all)
             (cl-letf (((symbol-function 's3-manager--dired-target)
                        (lambda () s3-buffer))
-                      ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                      ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
                       ((symbol-function 'read-multiple-choice)
                        (lambda (&rest _) (error "Must not ask per file")))
                       ((symbol-function 'message)
@@ -5987,11 +6571,18 @@ open, which is what a parallel driver would trip."
                  "Upload 2 files to s3://b/p/? "))
   (let ((q (s3-manager--batch-question "Copy 5 objects to s3://b/p/"
                                        '("a" "b" "c" "d") '("e"))))
-    (should (string-match-p "overwriting 4 (a, b, c)" q))
+    (should (string-match-p "overwriting 4 (a, b, c, …)" q))
     ;; Only the first three are named: a prompt that scrolls is one nobody
     ;; reads, and the count already says how many there are.
     (should-not (string-match-p ", d" q))
     (should (string-match-p "1 unchecked" q))))
+
+(ert-deftest s3-manager-test-name-some-ellipsizes-past-three ()
+  "Up to three names are joined; a fourth is replaced by an ellipsis."
+  (should (equal (s3-manager--name-some nil) ""))
+  (should (equal (s3-manager--name-some '("a" "b" "c")) "a, b, c"))
+  (should (equal (s3-manager--name-some '("a" "b" "c" "d")) "a, b, c, …")))
+
 
 ;;;; Refresh targets, so a batch can union them
 
@@ -6653,7 +7244,7 @@ The split is Dired's: a directory prompt for several, a filename for one."
           (s3-manager-test--marking-two
             (s3-manager-test--with-other-listing other "backup" "keep/"
                                                  "production"
-              (cl-letf (((symbol-function 'y-or-n-p)
+              (cl-letf (((symbol-function 'yes-or-no-p)
                          (lambda (p) (push p asked) t))
                         ((symbol-function 'message) #'ignore))
                 (s3-manager-test--with-fake-aws
@@ -6692,7 +7283,7 @@ reload would re-cache what the next invalidation was about to drop."
           (s3-manager-test--marking-two
             (s3-manager-test--with-other-listing other "backup" "keep/"
                                                  "production"
-              (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+              (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t))
                         ((symbol-function 's3-manager--refresh-listing)
                          (lambda (_profile bucket prefix &rest _)
                            (push (cons bucket prefix) refreshed)))
@@ -6736,7 +7327,7 @@ itself must write nothing, not half of itself."
   (let ((asked nil))
     (s3-manager-test--marking-two
       (s3-manager-test--with-other-listing other "backup" "keep/" "production"
-        (cl-letf (((symbol-function 'y-or-n-p)
+        (cl-letf (((symbol-function 'yes-or-no-p)
                    (lambda (p) (setq asked p) nil))
                   ((symbol-function 'message) #'ignore))
           (s3-manager-test--with-fake-aws
@@ -6757,7 +7348,7 @@ itself must write nothing, not half of itself."
           (s3-manager-test--marking-two
             (s3-manager-test--with-other-listing other "backup" "keep/"
                                                  "production"
-              (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) nil))
+              (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil))
                         ((symbol-function 'message) #'ignore))
                 (s3-manager-test--with-fake-aws
                     (:stdout "" :argv-file argv-file
@@ -6804,7 +7395,7 @@ duration -- and duration adds up."
     (s3-manager-test--with-fresh-error-buffer
       (s3-manager-test--marking-two
         (s3-manager-test--with-other-listing other "backup" "keep/" "production"
-          (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t))
                     ((symbol-function 'display-buffer) #'ignore)
                     ((symbol-function 'message)
                      (lambda (fmt &rest args)
@@ -6831,7 +7422,7 @@ duration -- and duration adds up."
         (s3-manager-test--marking-two
           (s3-manager-test--with-other-listing other "backup" "keep/"
                                                "production"
-            (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t))
                       ((symbol-function 'message) #'ignore))
               (s3-manager-test--with-fake-aws
                   (:stdout "" :argv-file argv-file
@@ -6903,7 +7494,7 @@ One dropped slash is what `s3 mv' own guard walks past -- measured."
           (s3-manager-test--marking-two
             (cl-letf (((symbol-function 'read-string)
                        (lambda (p &rest _) (setq prompt p) "s3://media/archive"))
-                      ((symbol-function 'y-or-n-p)
+                      ((symbol-function 'yes-or-no-p)
                        (lambda (p) (push p asked) t))
                       ((symbol-function 'message) #'ignore))
               (s3-manager-test--with-fake-aws
@@ -6952,7 +7543,7 @@ between one and several."
           (s3-manager-test--marking-two
             (cl-letf (((symbol-function 'read-string)
                        (lambda (p &rest _) (setq prompt p) "s3://media/moved/"))
-                      ((symbol-function 'y-or-n-p) (lambda (_) t))
+                      ((symbol-function 'yes-or-no-p) (lambda (_) t))
                       ((symbol-function 'message) #'ignore))
               (s3-manager-test--with-fake-aws
                   (:stdout "" :argv-file argv-file
@@ -6990,7 +7581,7 @@ quietly enlarge the next batch, or be acted on by `x'."
         (s3-manager-test--marking-two
           (cl-letf (((symbol-function 'read-string)
                      (lambda (&rest _) "s3://media/moved/"))
-                    ((symbol-function 'y-or-n-p) (lambda (_) t))
+                    ((symbol-function 'yes-or-no-p) (lambda (_) t))
                     ((symbol-function 's3-manager--refresh-listing) #'ignore)
                     ((symbol-function 'message) #'ignore))
             (s3-manager-test--with-fake-aws
@@ -7021,13 +7612,41 @@ than stopping it half-way through."
           (should (null (s3-manager-test--argv-records argv-file))))
       (delete-file argv-file))))
 
+(ert-deftest s3-manager-test-batch-move-asks-a-typed-question ()
+  "Moving two marked objects is confirmed by a typed answer, never a single key."
+  (let ((argv-file (make-temp-file "s3-r-argv"))
+        (typed nil)
+        (quick nil))
+    (unwind-protect
+        (s3-manager-test--marking-two
+          (cl-letf (((symbol-function 'read-string)
+                     (lambda (&rest _) "s3://media/moved/"))
+                    ((symbol-function 'y-or-n-p) (lambda (p) (push p quick) t))
+                    ((symbol-function 'yes-or-no-p) (lambda (p) (setq typed p) t))
+                    ((symbol-function 's3-manager--refresh-listing) #'ignore)
+                    ((symbol-function 'message) #'ignore))
+            (s3-manager-test--with-fake-aws
+                (:stdout "" :argv-file argv-file
+                 :head-exit 254 :head-stderr s3-manager-test--head-404)
+              (s3-manager-rename)
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (= 2 (length (seq-filter
+                                       (lambda (r) (member "mv" r))
+                                       (s3-manager-test--argv-records
+                                        argv-file)))))))))
+          (should (string-match-p "Move 2 objects to s3://media/moved/" typed))
+          (should-not quick))
+      (delete-file argv-file))))
+
+
 (ert-deftest s3-manager-test-a-batch-move-says-it-moved ()
   "A batch of moves reported as \"copied\" would say the sources survived."
   (let ((said nil))
     (s3-manager-test--marking-two
       (cl-letf (((symbol-function 'read-string)
                  (lambda (&rest _) "s3://media/moved/"))
-                ((symbol-function 'y-or-n-p) (lambda (_) t))
+                ((symbol-function 'yes-or-no-p) (lambda (_) t))
                 ((symbol-function 's3-manager--refresh-listing) #'ignore)
                 ((symbol-function 'message)
                  (lambda (fmt &rest args)
