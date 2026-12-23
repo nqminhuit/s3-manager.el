@@ -274,9 +274,7 @@ These commands have no key; run them with \\[execute-extended-command]:
   ;; that :noquery t stops Emacs even asking about at exit.
   (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)
   (add-hook 'kill-buffer-query-functions #'s3-manager--confirm-kill nil t)
-  (add-hook 'eldoc-documentation-functions #'s3-manager--eldoc-uri nil t)
-  ;; So a key added to the mode map reaches Evil in buffers already open.
-  (add-hook 'post-command-hook #'s3-manager--sync-evil-map nil t))
+  (add-hook 'eldoc-documentation-functions #'s3-manager--eldoc-uri nil t))
 
 
 ;;;; Killing
