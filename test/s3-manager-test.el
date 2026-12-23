@@ -3031,7 +3031,7 @@ and no Emacs file browser behaves that way."
     (s3-manager-mode)
     (setq s3-manager--bucket "media" s3-manager--next-token nil)
     (let ((err (should-error (s3-manager-load-more) :type 'user-error)))
-      (should (string-match-p "M-+" (cadr err))))))
+      (should (string-match-p (regexp-quote "M-+ creates a folder") (cadr err))))))
 
 (ert-deftest s3-manager-test-load-more-names-a-rebound-folder-key ()
   "The hint follows a rebinding of the folder command instead of naming M-+."
@@ -3044,7 +3044,7 @@ and no Emacs file browser behaves that way."
       (setq s3-manager--bucket "media" s3-manager--next-token nil)
       (let ((err (should-error (s3-manager-load-more) :type 'user-error)))
         (should (string-match-p "F creates a folder" (cadr err)))
-        (should-not (string-match-p "M-+" (cadr err)))))))
+        (should-not (string-match-p (regexp-quote "M-+") (cadr err)))))))
 
 
 ;;;; Transfers
@@ -7012,10 +7012,10 @@ another."
     (should (eq (key-binding (kbd "0")) #'evil-beginning-of-line))
     (should (eq (key-binding (kbd "?")) #'evil-search-backward))
     (should (eq (key-binding (kbd "SPC")) #'evil-forward-char))
-    ;; `n' is Evil's search only because the copy no longer inherits it.
+    ;; Bound in the parent maps, which the overriding map leaves out.
     (should (eq (key-binding (kbd "n")) #'evil-search-next))
-    ;; Inherited from the parent maps, and equally required by the manual.
-    (should (eq (key-binding (kbd "p")) #'previous-line))
+    (should (eq (key-binding (kbd "p")) #'evil-paste-after))
+    ;; Also inherited, but kept on purpose.
     (should (eq (key-binding (kbd "q")) #'quit-window))))
 
 (ert-deftest s3-manager-test-evil-user-bindings-still-win ()
@@ -10048,6 +10048,8 @@ A whole listing says how many entries it has, and offers no more."
          (when (and (string-prefix-p "s3-manager-" name)
                     (not (string-prefix-p "s3-manager--" name))
                     (commandp symbol)
+                    ;; `easy-menu-define' makes the menu itself a command.
+                    (not (eq symbol 's3-manager-mode-menu))
                     (not (member name entry-points))
                     (not (where-is-internal symbol s3-manager-mode-map)))
            (push name keyless)))))

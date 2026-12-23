@@ -256,7 +256,8 @@ These commands have no key; run them with \\[execute-extended-command]:
 `s3-manager-delete-recursive-dry-run', `s3-manager-get',
 `s3-manager-get-recursive', `s3-manager-dired-upload',
 `s3-manager-list-profiles', `s3-manager-forget-profiles' and
-`s3-manager-clear-cache'."
+`s3-manager-clear-cache'.  `s3-manager-view' is what
+\\[s3-manager-open] does on an object."
   ;; `tabulated-list-format' is deliberately NOT set here: one mode serves both
   ;; the bucket list and the object browser, and each setup function installs
   ;; its own layout.  The variable is buffer-local, so they cannot interfere.
