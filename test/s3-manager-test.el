@@ -179,7 +179,8 @@ one exit code for both cannot express it."
                 (should (= 2 (length records)))
                 (should (equal (member "s3api" (cadr records))
                                '("s3api" "put-object" "--bucket" "bk"
-                                 "--key" "archive/my photos/2026/")))))))
+                                 "--key" "archive/my photos/2026/"
+                                 "--output" "json")))))))
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-create-directory-preserves-existing-marker ()
@@ -4592,7 +4593,8 @@ transfer is `s3', where they mean partial success."
                (lambda (p) (setq prompt p) nil)))
       (should-error
        (s3-manager--confirm-overwrite
-        (s3-manager-test--json "head-object.json") "s3://media/README.md")
+        (s3-manager-test--json "head-object.json") "s3://media/README.md"
+        "Upload aborted")
        :type 'user-error))
     (should (string-match-p "s3://media/README.md" prompt))
     (should (string-match-p "12 MiB" prompt))
@@ -4630,7 +4632,8 @@ transfer is `s3', where they mean partial success."
   "Copy and move must not report themselves as an aborted upload."
   (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil)))
     (should-error (s3-manager--confirm-overwrite
-                   (s3-manager-test--json "head-object.json") "s3://b/k")
+                   (s3-manager-test--json "head-object.json") "s3://b/k"
+                   "Upload aborted")
                   :type 'user-error)
     ;; The message is the argument, so a caller can say which verb it was.
     (should (equal (cadr (should-error
@@ -4639,6 +4642,28 @@ transfer is `s3', where they mean partial success."
                            "s3://b/k" "Move aborted")
                           :type 'user-error))
                    "Move aborted"))))
+
+(ert-deftest s3-manager-test-s3-flags-cover-the-four-modes ()
+  "Each mode adds exactly its own flags, and never one that hides progress."
+  (should (equal (s3-manager--s3-flags nil nil) '("--progress-frequency" "1")))
+  (should (equal (s3-manager--s3-flags t nil)
+                 '("--recursive" "--progress-frequency" "1")))
+  (should (equal (s3-manager--s3-flags nil t) '("--dryrun")))
+  (should (equal (s3-manager--s3-flags t t) '("--recursive" "--dryrun")))
+  (dolist (recursive '(nil t))
+    (dolist (dry-run '(nil t))
+      (let ((flags (s3-manager--s3-flags recursive dry-run)))
+        (should-not (member "--quiet" flags))
+        (should-not (member "--only-show-errors" flags))))))
+
+(ert-deftest s3-manager-test-s3api-args-keep-order-and-ask-for-json ()
+  "Arguments keep the order given, and JSON output always comes last."
+  (should (equal (s3-manager--s3api-args "put-object" "--bucket" "b"
+                                         "--key" "k/")
+                 '("s3api" "put-object" "--bucket" "b" "--key" "k/"
+                   "--output" "json")))
+  (should (equal (s3-manager--s3api-args "list-buckets")
+                 '("s3api" "list-buckets" "--output" "json"))))
 
 (ert-deftest s3-manager-test-head-object-args-name-the-bucket ()
   "A copy probes its destination, which need not be this buffer's bucket."
@@ -4661,7 +4686,7 @@ would miss an existing destination entirely."
               (:head-exit 254 :head-stderr s3-manager-test--head-404
                :argv-file argv-file)
             (s3-manager--head-object
-             "backup" "a.txt"
+             "backup" "a.txt" "Copy"
              (lambda (_) (setq branch 'present))
              (lambda () (setq branch 'absent))
              (lambda () (setq branch 'unknown)))
@@ -5043,6 +5068,30 @@ the upload would be worse than no preview at all."
       (should-not (member "--dryrun" real))
       (should-not (member "--progress-frequency" preview)))))
 
+(ert-deftest s3-manager-test-recursive-previews-match-their-transfers ()
+  "A recursive upload, copy and move differ from their previews only by flags.
+The preview swaps `--progress-frequency 1' for `--dryrun' and nothing else."
+  (let* ((s3-manager-upload-follow-symlinks nil)
+         (decisive (lambda (args)
+                     (seq-remove
+                      (lambda (a) (member a '("--dryrun" "--progress-frequency" "1")))
+                      args)))
+         (check (lambda (real preview)
+                  (should (equal (funcall decisive real) (funcall decisive preview)))
+                  (should (equal (seq-difference real preview)
+                                 '("--progress-frequency" "1")))
+                  (should (equal (seq-difference preview real) '("--dryrun"))))))
+    (funcall check
+             (s3-manager--upload-args "/srv/photos" "s3://b/photos/" t)
+             (s3-manager--upload-args "/srv/photos" "s3://b/photos/" t t))
+    (dolist (move '(nil t))
+      (let ((job (s3-manager-copy-job--create
+                  :profile "p" :source-bucket "a" :source-key "k/"
+                  :bucket "b" :key "k2/" :recursive t :move move)))
+        (funcall check
+                 (s3-manager--copy-args job)
+                 (s3-manager--copy-args job t))))))
+
 (ert-deftest s3-manager-test-upload-dry-run-renders-and-writes-nothing ()
   "The preview lands in the shared dry-run buffer, and no transfer starts."
   (s3-manager-test--with-upload-source source
@@ -5292,6 +5341,47 @@ next keystroke would delete whatever this listed."
       (should (string-match-p "s3 rm --dryrun" (s3-manager-test--error-text)))
       (should (null (s3-manager-test--dry-run-text))))))
 
+
+(defun s3-manager-test--dry-run-failure (run)
+  "Call RUN in an object buffer, where its dry run fails; return the error report.
+Asserts that no preview was shown for the failure."
+  (s3-manager-test--with-fresh-dry-run-buffer
+    (s3-manager-test--with-fresh-error-buffer
+      (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                ((symbol-function 'message) #'ignore))
+        (s3-manager-test--with-fake-aws
+            (:stderr "An error occurred (AccessDenied) when calling the ListObjectsV2 operation"
+             :exit 254)
+          (s3-manager-test--in-object-buffer
+            (funcall run)
+            (should (s3-manager-test--wait
+                     (lambda () (s3-manager-test--error-text)) 5)))))
+      (should (null (s3-manager-test--dry-run-text)))
+      (s3-manager-test--error-text))))
+
+(ert-deftest s3-manager-test-dry-run-failures-name-their-command ()
+  "A failed preview is reported under its own command, never another one."
+  (s3-manager-test--with-upload-source source
+    (should (string-match-p
+             "s3 cp --dryrun"
+             (s3-manager-test--dry-run-failure
+              (lambda ()
+                (cl-letf (((symbol-function 'read-file-name)
+                           (lambda (&rest _) source)))
+                  (s3-manager-upload-dry-run)))))))
+  (should (string-match-p
+           "s3 rm --dryrun"
+           (s3-manager-test--dry-run-failure
+            (lambda ()
+              (s3-manager-test--goto-directory)
+              (s3-manager-delete-recursive-dry-run)))))
+  (should (string-match-p
+           "s3 mv --dryrun"
+           (s3-manager-test--dry-run-failure
+            (lambda ()
+              (s3-manager-test--goto-object)
+              (s3-manager-test--copying-to "s3://backup/README.md"
+                (s3-manager-copy-dry-run t)))))))
 
 ;;;; Viewing
 
@@ -6400,6 +6490,65 @@ previews would be worse than no preview at all."
           (should (string-match-p "Would move"
                                   (s3-manager-test--dry-run-text))))
       (delete-file argv-file))))
+
+(defun s3-manager-test--internal-error-report (stub run)
+  "Run RUN in an object buffer whose probe answers 404, and return the error report.
+STUB is a cons of a function symbol and its replacement, which signals
+the step after the probe.  The report is the one the failure leaves."
+  (s3-manager-test--with-fresh-error-buffer
+    (cl-letf (((symbol-function (car stub)) (cdr stub))
+              ((symbol-function 'message) #'ignore)
+              ((symbol-function 'display-buffer) #'ignore))
+      (s3-manager-test--with-fake-aws
+          (:stdout "" :head-exit 254 :head-stderr s3-manager-test--head-404)
+        (s3-manager-test--in-object-buffer
+          (funcall run)
+          (should (s3-manager-test--wait
+                   (lambda () (s3-manager-test--error-text)) 5)))
+        (s3-manager-test--error-text)))))
+
+(defun s3-manager-test--failing (&rest _)
+  "Stand in for a step that fails after the existence check."
+  (error "Injected failure"))
+
+(ert-deftest s3-manager-test-copy-internal-error-is-reported-as-copy ()
+  "An error after the probe names the copy, never an upload."
+  (let ((report (s3-manager-test--internal-error-report
+                 (cons 's3-manager--copy-start #'s3-manager-test--failing)
+                 (lambda ()
+                   (s3-manager-test--goto-object)
+                   (s3-manager-test--copying-to "s3://backup/README.md"
+                     (s3-manager-copy-to))))))
+    (should (string-match-p "^=== .*  copy$" report))
+    (should-not (string-match-p "upload" report))))
+
+(ert-deftest s3-manager-test-move-internal-error-is-reported-as-move ()
+  "An error after the probe names the move, never an upload."
+  (let ((report (s3-manager-test--internal-error-report
+                 (cons 's3-manager--copy-start #'s3-manager-test--failing)
+                 (lambda ()
+                   (s3-manager-test--goto-object)
+                   (s3-manager-test--copying-to "s3://media/renamed.md"
+                     (s3-manager-rename))))))
+    (should (string-match-p "^=== .*  move$" report))
+    (should-not (string-match-p "upload" report))))
+
+(ert-deftest s3-manager-test-create-folder-internal-error-is-reported-as-create-folder ()
+  "A failure writing the folder marker names the folder, never an upload."
+  (let* ((real (symbol-function 's3-manager--aws-async))
+         (stub (cons 's3-manager--aws-async
+                     (lambda (args &rest keys)
+                       (if (member "put-object" args)
+                           (s3-manager-test--failing)
+                         (apply real args keys)))))
+         (report (s3-manager-test--internal-error-report
+                  stub
+                  (lambda ()
+                    (cl-letf (((symbol-function 'read-string)
+                               (lambda (&rest _) "photos")))
+                      (s3-manager-create-directory))))))
+    (should (string-match-p "^=== .*  create folder$" report))
+    (should-not (string-match-p "upload" report))))
 
 (ert-deftest s3-manager-test-copy-dry-run-refuses-a-self-copy ()
   "The guards run before the preview, so it cannot preview the impossible."
@@ -8604,6 +8753,43 @@ on one of these numbers and on no part of the other."
         (s3-manager-mark))
       (should (string-prefix-p "S3: 2 marked" (car said)))
       (should (= 3 (hash-table-count s3-manager--marks))))))
+
+(defconst s3-manager-test--feature-files
+  '("s3-manager-operation.el" "s3-manager-transfer.el" "s3-manager-view.el"
+    "s3-manager-delete.el" "s3-manager-copy.el" "s3-manager-folder.el")
+  "Feature files that must each load on its own, in a fresh Emacs.")
+
+(defun s3-manager-test--load-alone (file form)
+  "Load FILE in a fresh batch Emacs, then evaluate FORM there.
+Return the exit status and the standard output."
+  (let* ((repo (expand-file-name ".." s3-manager-test--dir))
+         (tmpdir (make-temp-file "s3-layer" t))
+         (process-environment
+          (cons (format "TMPDIR=%s" tmpdir) process-environment)))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((status (call-process (expand-file-name invocation-name
+                                                        invocation-directory)
+                                      nil t nil
+                                      "-Q" "--batch" "-L" repo
+                                      "-l" (expand-file-name file repo)
+                                      "--eval" form)))
+            (cons status (buffer-string))))
+      (delete-directory tmpdir t))))
+
+(ert-deftest s3-manager-test-each-feature-file-loads-alone ()
+  "Every feature file loads without the others being loaded first."
+  (dolist (file s3-manager-test--feature-files)
+    (should (equal (list file 0)
+                   (list file (car (s3-manager-test--load-alone file "(kill-emacs 0)")))))))
+
+(ert-deftest s3-manager-test-delete-and-folder-do-not-load-transfer ()
+  "Deleting and creating folders need no transfer code, so they must not pull it in."
+  (dolist (file '("s3-manager-delete.el" "s3-manager-folder.el"))
+    (let ((result (s3-manager-test--load-alone
+                   file "(princ (format \"TRANSFER=%s\" (featurep 's3-manager-transfer)))")))
+      (should (equal (list file 0) (list file (car result))))
+      (should (string-match-p "TRANSFER=nil" (cdr result))))))
 
 (ert-deftest s3-manager-test-argv-records-ignores-a-half-written-record ()
   "The double appends while these tests poll, so the reader must not count

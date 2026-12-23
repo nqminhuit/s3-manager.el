@@ -151,6 +151,10 @@ Never executed, but quoted anyway: it appears in
 into a shell to reproduce the failure."
   (s3-manager--redact (s3-manager--quote-argv argv)))
 
+(defun s3-manager--s3api-args (operation &rest args)
+  "Return the arguments calling `s3api' OPERATION with ARGS, for JSON output."
+  (append (list "s3api" operation) args (list "--output" "json")))
+
 
 ;;;; Output parsing
 

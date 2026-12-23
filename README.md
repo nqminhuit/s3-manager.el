@@ -266,9 +266,7 @@ eask compile && eask test ert ./test/s3-manager-test.el
 Tests need no network and no `~/.aws` — `test/fake-aws` stands in for the CLI.
 Tests tagged `cli` and `evil` skip themselves when those are absent.
 
-The package is nine layered files, each requiring only the ones below it:
-`core` → `process` → `model` → `ui` → `transfer` → `view`/`delete`/`copy`, with
-`s3-manager.el` as the entry point.
+The package is eleven layered files, each requiring only the ones below it: `core` → `process` → `model` → `ui` → `operation` → `transfer` → `view`/`delete`/`copy`/`folder`, with `s3-manager.el` as the entry point.
 
 [`doc/SPEC.md`](doc/SPEC.md) is the design document, including an appendix of
 AWS CLI behaviour that was measured rather than assumed. Release notes are

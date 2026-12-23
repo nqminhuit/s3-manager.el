@@ -11,8 +11,7 @@
 ;;; Commentary:
 
 ;; Download and upload.  Bytes move with `aws s3 cp', which does multipart
-;; transfers and reports progress.  A transfer is neither registered nor
-;; generation-guarded, so navigating away cannot abort one.
+;; transfers and reports progress.
 
 ;;; Code:
 
@@ -23,6 +22,7 @@
 (require 's3-manager-process)
 (require 's3-manager-model)
 (require 's3-manager-ui)
+(require 's3-manager-operation)
 
 ;;;; Transfers
 ;;
@@ -67,89 +67,6 @@ CLI's own failure would be mystifying."
                              1))
                         names)))
 
-(defun s3-manager--transfer-finished ()
-  "Note that one transfer in this buffer has stopped."
-  (setq s3-manager--transfers (max 0 (1- s3-manager--transfers)))
-  (when (zerop s3-manager--transfers)
-    (setq s3-manager--transfer-status nil))
-  (force-mode-line-update))
-
-(defun s3-manager--large-transfer-p (size)
-  "Return non-nil when a transfer of SIZE should offer its command.
-SIZE is a byte count, or `unbounded' for a recursive transfer."
-  (and s3-manager-large-transfer-size
-       (or (eq size 'unbounded)
-           (and (integerp size) (> size s3-manager-large-transfer-size)))))
-
-(defun s3-manager--offer-command (args description size)
-  "Ask whether to run ARGS here, or hand over the command line.
-DESCRIPTION and SIZE are as in `s3-manager--offer-commands', of which
-this is the one-command form."
-  (s3-manager--offer-commands (list args) description size))
-
-(defun s3-manager--offer-commands (argvs description size)
-  "Ask whether to run ARGVS here, or hand over the command lines.
-Returns non-nil to run them, nil when they were handed over instead, and
-signals a `user-error' on quit -- so a caller can write
-`(when (s3-manager--offer-commands ...) ...)'.
-
-DESCRIPTION names the operation.  SIZE decides whether to ask at all;
-for a batch it is the total, not the largest member, since what makes a
-transfer worth leaving Emacs for is duration and duration adds up."
-  (if (not (s3-manager--large-transfer-p size))
-      t
-    (pcase (car (read-multiple-choice
-                 (format "%s (%s)" description
-                         (if (eq size 'unbounded)
-                             "recursive, size unknown"
-                           (s3-manager--format-size size)))
-                 '((?r "run here" "Transfer it from Emacs, as usual")
-                   (?c "copy command"
-                       "Put the aws command in the kill ring instead")
-                   (?q "quit" "Do nothing"))))
-      (?r t)
-      (?c (s3-manager--show-commands
-           (mapcar (lambda (args)
-                     (s3-manager--full-argv s3-manager--profile args))
-                   argvs))
-          nil)
-      (_ (user-error "Aborted")))))
-
-(defun s3-manager--transfer (args description &optional on-done on-failure)
-  "Run the transfer ARGS, reporting progress in the current buffer.
-DESCRIPTION names the operation in messages and error reports.  ON-DONE
-runs after it succeeds, ON-FAILURE after it fails -- for releasing
-whatever the caller set up in advance."
-  (cl-incf s3-manager--transfers)
-  (setq s3-manager--transfer-status "starting")
-  (force-mode-line-update)
-  (message "S3: %s..." description)
-  (s3-manager--aws-async
-   args
-   :profile s3-manager--profile
-   :buffer (current-buffer)
-   ;; Neither :register nor :generation: navigating away must not abort a
-   ;; multi-gigabyte transfer.
-   :parse nil
-   ;; Not `s3-manager-timeout': that deadline runs from the start, so a
-   ;; transfer big enough to outlast it is killed while healthy.
-   :timeout s3-manager-transfer-timeout
-   :progress-stream 'stdout
-   ;; No --quiet and no --only-show-errors: both suppress the progress this
-   ;; depends on.  --progress-frequency throttles it at the source.
-   :on-progress (lambda (segment)
-                  (setq s3-manager--transfer-status
-                        (s3-manager--format-progress segment))
-                  (force-mode-line-update))
-   :on-success (lambda (_output)
-                 (s3-manager--transfer-finished)
-                 (message "S3: %s -- done" description)
-                 (when on-done (funcall on-done)))
-   :on-error (lambda (err)
-               (s3-manager--transfer-finished)
-               (s3-manager--report-error err description)
-               (when on-failure (funcall on-failure)))))
-
 (defun s3-manager--read-destination-file (name)
   "Read a local destination for an object called NAME."
   (let ((chosen (expand-file-name
@@ -182,10 +99,7 @@ With RECURSIVE, URI is a prefix and its whole tree comes down.  A value
 rather than a command, so what runs and what is shown are one vector.
 DESTINATION is absolute, so it cannot be read as an option."
   (append (list "s3" "cp" uri destination)
-          (when recursive '("--recursive"))
-          ;; No --quiet and no --only-show-errors: both suppress the progress
-          ;; the mode line depends on.
-          '("--progress-frequency" "1")))
+          (s3-manager--s3-flags recursive nil)))
 
 (defun s3-manager--download-one (entry)
   "Download the single object ENTRY, asking where it should land."
@@ -431,18 +345,15 @@ cannot be read as an option.
 Everything deciding *what* is sent is shared between the two forms: a
 preview that could differ from what it previews is worse than none, and
 the symlink decision leans on it."
-  (append (list "s3" "cp"
-                (if recursive (file-name-as-directory source) source)
-                uri)
-          (when recursive '("--recursive"))
-          (when (and recursive (not s3-manager-upload-follow-symlinks))
-            '("--no-follow-symlinks"))
-          (if dry-run
-              '("--dryrun")
-            ;; No --quiet and no --only-show-errors: both suppress the
-            ;; progress the mode line depends on.  Neither belongs in a dry
-            ;; run, which transfers nothing to report on.
-            '("--progress-frequency" "1"))))
+  (let ((flags (s3-manager--s3-flags recursive dry-run)))
+    (when (and recursive (not s3-manager-upload-follow-symlinks))
+      ;; Directly after --recursive, which heads the list.
+      (setq flags (cons (car flags)
+                        (cons "--no-follow-symlinks" (cdr flags)))))
+    (append (list "s3" "cp"
+                  (if recursive (file-name-as-directory source) source)
+                  uri)
+            flags)))
 
 (defun s3-manager--upload-description (source uri)
   "Return the gerund clause naming an upload of SOURCE to URI."
@@ -468,122 +379,6 @@ called on failure too."
      (lambda () (funcall finish t))
      ;; Also on failure: `aws s3' exits 1 or 2 having done part of the work.
      (lambda () (funcall finish nil)))))
-
-(defun s3-manager--prompt-later (buffer thunk &optional context)
-  "Run THUNK in BUFFER from a zero-second timer.
-CONTEXT names the operation in a failure report; it defaults to
-\"Upload\".
-
-A prompt inside a process sentinel re-enters the minibuffer from
-wherever Emacs happened to be, so every branch takes this hop and
-ordering cannot depend on the answer.  A `user-error' from THUNK is the
-user declining; anything else is reported, since a signal inside a timer
-is easy to miss."
-  (let ((context (or context "Upload")))
-    (run-at-time
-     0 nil
-     (lambda ()
-       (when (buffer-live-p buffer)
-         (with-current-buffer buffer
-           (condition-case err
-               (funcall thunk)
-             (user-error (message "S3: %s" (error-message-string err)))
-             (error
-              (s3-manager--report-error
-               (s3-manager--local-error context (error-message-string err))
-               (downcase context))))))))))
-
-(defun s3-manager--confirm-late (question)
-  "Ask QUESTION, requiring a typed answer.
-For prompts run by `s3-manager--prompt-later': they can appear while the
-user is typing elsewhere, and `y-or-n-p' takes a stray Space as yes."
-  (yes-or-no-p question))
-
-(defun s3-manager--head-object-absent-p (err)
-  "Return non-nil when ERR is `head-object' reporting that the key is absent.
-An allowlist, never a denylist: 403 is a permission error and 255 an
-unreachable endpoint, and reading either as absence would silently
-overwrite an object.  The stderr matched is botocore's own format
-string, so it is identical across S3-compatible endpoints."
-  (and (eq (nth 0 err) 's3-manager-cli-error)
-       (eql (nth 2 err) 254)
-       (string-match-p
-        "An error occurred (404) when calling the HeadObject operation"
-        (or (nth 3 err) ""))))
-
-(defun s3-manager--confirm-overwrite (response uri &optional aborted)
-  "Confirm overwriting URI, which `head-object' RESPONSE says exists.
-Signals a `user-error' reading ABORTED, by default \"Upload aborted\",
-when the answer is no.  The service's own size and date are shown: they
-are what says whether this is the object the user thinks it is."
-  (unless (s3-manager--confirm-late
-           (format "%s already exists (%s, modified %s).  Overwrite? "
-                   uri
-                   (s3-manager--format-size
-                    (alist-get 'ContentLength response))
-                   (s3-manager--format-date
-                    (alist-get 'LastModified response))))
-    (user-error "%s" (or aborted "Upload aborted"))))
-
-(defun s3-manager--head-object-args (bucket key)
-  "Return the `head-object' arguments probing KEY in BUCKET."
-  (list "s3api" "head-object" "--bucket" bucket "--key" key "--output" "json"))
-
-(defun s3-manager--head-object (bucket key on-present on-absent on-unknown)
-  "Ask whether KEY exists in BUCKET, then take one of three branches.
-ON-PRESENT is called with the parsed response; the other two take no
-arguments.  ON-UNKNOWN means the check itself failed, already reported.
-
-BUCKET is explicit because a copy's destination need not be the bucket
-on screen; the profile is this buffer's and must be, since one
-invocation carries one --profile.
-
-Every branch goes through `s3-manager--prompt-later': this runs in a
-sentinel and all three callers may prompt."
-  (let ((origin (current-buffer)))
-    (s3-manager--aws-async
-     (s3-manager--head-object-args bucket key)
-     :profile s3-manager--profile
-     :buffer origin
-     ;; No :register -- that slot belongs to the listing, and taking it would
-     ;; orphan a fetch and let `^' cancel this probe.  No :generation either:
-     ;; the user asked for this and must get an answer even after navigating,
-     ;; which is why the caller captures what it needs beforehand.
-     :name "s3-head-object"
-     :on-success (lambda (response)
-                   (s3-manager--prompt-later
-                    origin (lambda () (funcall on-present response))))
-     :on-error
-     (lambda (err)
-       (if (s3-manager--head-object-absent-p err)
-           (s3-manager--prompt-later origin on-absent)
-         ;; Not absence: the check itself failed.  Real AWS answers 403
-         ;; rather than 404 for a missing key when the caller lacks
-         ;; s3:ListBucket, so refusing outright would make this useless under
-         ;; a tight policy -- but proceeding silently would be an unannounced
-         ;; overwrite.  Report it, then let the caller ask.
-         (s3-manager--report-error err "head-object")
-         (s3-manager--prompt-later origin on-unknown))))))
-
-(defun s3-manager--upload-probe (source uri key)
-  "Check whether KEY exists, then upload SOURCE to URI.
-`aws s3 cp' overwrites without a word, so `s3api head-object' is the
-only way to ask first.  The CLI's own `--no-overwrite' skips silently
-rather than asking, and is not available at the version required here."
-  (message "S3: checking %s..." uri)
-  (let ((start (lambda () (s3-manager--upload-start source uri key))))
-    (s3-manager--head-object
-     s3-manager--bucket key
-     (lambda (response)
-       (s3-manager--confirm-overwrite response uri)
-       (funcall start))
-     start
-     (lambda ()
-       (unless (s3-manager--confirm-late
-                (format "Could not check whether %s exists.  Upload anyway? "
-                        uri))
-         (user-error "Upload aborted"))
-       (funcall start)))))
 
 (defun s3-manager-upload ()
   "Upload a local file or directory into the prefix being shown.
@@ -615,7 +410,9 @@ directory goes recursively, after a typed confirmation."
              (s3-manager--upload-args source uri nil)
              (s3-manager--upload-description source uri)
              (or (file-attribute-size (file-attributes source)) 0))
-        (s3-manager--upload-probe source uri key)))))
+        (s3-manager--probe-then
+         s3-manager--bucket key "Upload"
+         (lambda () (s3-manager--upload-start source uri key)))))))
 
 (declare-function dired-get-marked-files "dired"
                   (&optional localp arg filter distinguish-one-marked error))
@@ -649,52 +446,6 @@ A visible one wins, so the window layout picks the destination."
       (s3-manager--refuse-remote file "read it"))
     (mapcar #'expand-file-name files)))
 
-(defun s3-manager--probe-each (bucket keys existing unchecked done)
-  "Probe KEYS in BUCKET one at a time, then call DONE with EXISTING and UNCHECKED.
-BUCKET is explicit because a copy's destination need not be the bucket
-on screen; the profile is this buffer's and must be.
-
-Sequential: the ordering makes the confirmation reproducible, and the
-probes are dwarfed by the transfer that follows.  Collected rather than
-asked as they go, because a probe per object is bounded and a prompt per
-object is not."
-  (if (null keys)
-      (funcall done (nreverse existing) (nreverse unchecked))
-    (let ((key (car keys)) (rest (cdr keys)))
-      (s3-manager--aws-async
-       ;; The argv helper, not `s3-manager--head-object': these callbacks
-       ;; classify and chain rather than prompt, and its timer hop would defer
-       ;; every step of the batch for no reason.
-       (s3-manager--head-object-args bucket key)
-       :profile s3-manager--profile
-       :buffer (current-buffer)
-       :name "s3-head-object"
-       :on-success
-       (lambda (_response)
-         (s3-manager--probe-each bucket rest (cons key existing) unchecked done))
-       :on-error
-       (lambda (err)
-         (if (s3-manager--head-object-absent-p err)
-             (s3-manager--probe-each bucket rest existing unchecked done)
-           (s3-manager--record-error err "head-object")
-           (s3-manager--probe-each bucket rest existing (cons key unchecked)
-                                   done)))))))
-
-(defun s3-manager--batch-question (lead existing unchecked &optional note)
-  "Return the one confirmation covering a batch.
-LEAD names the operation and its destination; EXISTING and UNCHECKED are
-what `s3-manager--probe-each' found.  Only three overwrite victims are
-named -- a prompt that scrolls is a prompt nobody reads.  NOTE, when
-given, ends the question."
-  (concat lead
-          (when existing
-            (format ", overwriting %d (%s)" (length existing)
-                    (s3-manager--name-some existing)))
-          (when unchecked
-            (format ", %d unchecked" (length unchecked)))
-          note
-          "? "))
-
 (defun s3-manager--upload-counts (sources)
   "Describe SOURCES as a count of files and of directories."
   (let* ((directories (seq-count #'file-directory-p sources))
@@ -706,26 +457,6 @@ given, ends the question."
                  (when (> directories 0)
                    (s3-manager--count directories "directory" "directories"))))
      " and ")))
-
-(defun s3-manager--run-sequentially (items start finish)
-  "Run START on each of ITEMS in turn, then call FINISH with the failures.
-START receives one item and a continuation, and must call that
-continuation exactly once -- non-nil for success -- on *both* paths, or
-the batch stops there with the rest unattempted and no summary.  FINISH
-receives how many failed.
-
-Sequential: each transfer is an `aws' process holding a pipe and two
-buffers, and one listing can hand this hundreds of marked objects."
-  (let ((failed 0) (step nil))
-    (setq step
-          (lambda (remaining)
-            (if (null remaining)
-                (funcall finish failed)
-              (funcall start (car remaining)
-                       (lambda (ok)
-                         (unless ok (setq failed (1+ failed)))
-                         (funcall step (cdr remaining)))))))
-    (funcall step items)))
 
 (defun s3-manager--upload-batch (sources prefix)
   "Upload SOURCES into PREFIX one at a time, refreshing when the last lands."
@@ -798,7 +529,8 @@ file is not."
                         (when recursive
                           ", replacing existing objects under directories unchecked")))
                 (user-error "Upload aborted"))
-              (s3-manager--upload-batch sources prefix)))))))))
+              (s3-manager--upload-batch sources prefix))
+            "Upload")))))))
 
 ;;;###autoload
 (defun s3-manager-dired-do-copy (&optional arg)
@@ -827,22 +559,10 @@ would be replaced, and pretending otherwise needs a probe per file."
          (uri (s3-manager--s3-uri key)))
     (message "S3: listing what uploading %s would write..."
              (abbreviate-file-name source))
-    (s3-manager--aws-async
+    (s3-manager--run-dry-run
      (s3-manager--upload-args source uri recursive t)
-     :profile s3-manager--profile
-     :buffer (current-buffer)
-     :parse nil
-     ;; Enumerates the whole tree, which is what it is recommended for.
-     :timeout s3-manager-transfer-timeout
-     :name "s3-cp-dryrun"
-     :on-success
-     (lambda (output)
-       (s3-manager--show-dry-run
-        (format "Would upload %s to %s:"
-                (abbreviate-file-name source) uri)
-        output))
-     :on-error (lambda (err)
-                 (s3-manager--report-error err "s3 cp --dryrun")))))
+     (format "Would upload %s to %s:" (abbreviate-file-name source) uri)
+     "s3 cp --dryrun")))
 
 (provide 's3-manager-transfer)
 

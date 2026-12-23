@@ -1990,21 +1990,24 @@ runs backwards in two places: the keymap binds commands defined above it, and
 `s3-manager-open` calls `s3-manager-view`. Those are `declare-function`ed, since a `#'` reference to an undefined function
 is a warning and warnings are fatal here.
 
+The order, lowest first: `core` → `process` → `model` → `ui` → `operation` → `transfer` → `view`/`delete`/`copy`/`folder`. Each of the last four requires only what it uses: `view` and `copy` call download functions and so require `transfer`; `delete` and `folder` stop at `operation`.
+
 ```
-s3-manager.el          entry point: M-x s3-manager, and the requires
-s3-manager-core.el     options, buffer-local state, error reporting
-s3-manager-process.el  the async CLI transport, profiles
-s3-manager-model.el    entries and the listing cache
-s3-manager-ui.el       major mode, rendering, navigation, marks
-s3-manager-transfer.el download and upload
-s3-manager-view.el     reading a small object
-s3-manager-delete.el   removing objects and prefixes
-s3-manager-copy.el     copy and move between S3 locations
-s3-manager-folder.el   creating folders
-Eask                   build / lint / test manifest
-README.md              user-facing documentation
-LICENSE                GPL-3.0
-doc/SPEC.md            this document
+s3-manager.el           entry point: M-x s3-manager, and the requires
+s3-manager-core.el      options, buffer-local state, error reporting
+s3-manager-process.el   the async CLI transport, profiles
+s3-manager-model.el     entries and the listing cache
+s3-manager-ui.el        major mode, rendering, navigation, marks
+s3-manager-operation.el transfers, existence checks, batches, dry runs
+s3-manager-transfer.el  download and upload
+s3-manager-view.el      reading a small object
+s3-manager-delete.el    removing objects and prefixes
+s3-manager-copy.el      copy and move between S3 locations
+s3-manager-folder.el    creating folders
+Eask                    build / lint / test manifest
+README.md               user-facing documentation
+LICENSE                 GPL-3.0
+doc/SPEC.md             this document
 test/
   s3-manager-test.el   ERT suite
   fixtures/
