@@ -58,7 +58,7 @@ that key is left intact.  No local directory or temporary file is needed."
        (s3-manager--after-create-directory profile bucket key))
      (lambda ()
        (s3-manager--aws-async
-        (s3-manager--s3api-args "put-object" "--bucket" bucket "--key" key)
+        (s3-manager--s3api-args "put-object" `((Bucket . ,bucket) (Key . ,key)))
         :profile profile :buffer (current-buffer) :parse nil
         ;; No listing registration or generation: navigation must not cancel
         ;; the write or redirect its completion to a different prefix.

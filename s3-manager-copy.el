@@ -211,6 +211,96 @@ would re-cache what the next invalidation drops."
      (s3-manager-job-profile job)
      (mapcan #'s3-manager--copy-targets jobs))))
 
+;;;; Folder markers
+;;
+;; `aws s3 cp' and `mv' with `--recursive' skip zero-byte keys ending in "/"
+;; and still exit 0, so those are carried over one request each.
+
+(defconst s3-manager--marker-query
+  "Contents[?Size==`0` && ends_with(Key, `/`)].Key"
+  "JMESPath picking the folder markers out of a listing.")
+
+(cl-defun s3-manager--marker-request (job context args on-success on-failure
+                                          &key parse
+                                          (timeout s3-manager-timeout))
+  "Run ARGS for JOB's folder markers, then call ON-SUCCESS or ON-FAILURE.
+CONTEXT names the request in a failure report.  PARSE and TIMEOUT are as
+in `s3-manager--aws-async'."
+  (let ((fail (lambda (err)
+                (s3-manager--report-error err context)
+                (funcall on-failure))))
+    ;; A request that cannot start must still end the job, or a batch stalls.
+    (condition-case err
+        (s3-manager--aws-async
+         args
+         :profile (s3-manager-job-profile job)
+         :buffer (current-buffer)
+         :parse parse
+         :timeout timeout
+         :name "s3-folder-marker"
+         :operation (if (s3-manager-job-move job) "moving" "copying")
+         :on-success on-success
+         :on-error fail)
+      (error (funcall fail (s3-manager--local-error
+                            context (error-message-string err)))))))
+
+(defun s3-manager--copy-marker (job marker done)
+  "Carry the folder MARKER of JOB across, then call DONE, non-nil on success.
+A move deletes the source marker only once its copy exists."
+  (let* ((key (concat (s3-manager-job-key job)
+                      (substring marker
+                                 (length (s3-manager-job-source-key job)))))
+         (failed (lambda () (funcall done nil)))
+         (remove-source
+          (lambda ()
+            (if (not (s3-manager-job-move job))
+                (funcall done t)
+              (s3-manager--marker-request
+               job "delete-object (folder marker)"
+               (s3-manager--s3api-args
+                "delete-object"
+                `((Bucket . ,(s3-manager-job-source-bucket job))
+                  (Key . ,marker)))
+               (lambda (_output) (funcall done t))
+               failed)))))
+    ;; Empty when a folder's own marker lands on the bucket root.
+    (if (string-empty-p key)
+        (funcall remove-source)
+      (s3-manager--marker-request
+       job "put-object (folder marker)"
+       (s3-manager--s3api-args
+        "put-object" `((Bucket . ,(s3-manager-job-bucket job)) (Key . ,key)))
+       (lambda (_output) (funcall remove-source))
+       failed))))
+
+(defun s3-manager--copy-markers (job done)
+  "Carry JOB's folder markers across, then call DONE.
+DONE receives nil on success, else a clause saying what was left undone."
+  (let ((past (if (s3-manager-job-move job) "moved" "copied")))
+    (s3-manager--marker-request
+     job "list-objects-v2 (folder markers)"
+     ;; Without `--no-paginate', so the CLI follows every page.
+     (s3-manager--s3api-args
+      "list-objects-v2"
+      `((Bucket . ,(s3-manager-job-source-bucket job))
+        (Prefix . ,(s3-manager-job-source-key job)))
+      "--query" s3-manager--marker-query)
+     (lambda (markers)
+       (s3-manager--run-batch
+        markers
+        (lambda (marker next) (s3-manager--copy-marker job marker next))
+        (lambda (failed)
+          (funcall done
+                   (unless (zerop failed)
+                     (format "%s could not be %s"
+                             (s3-manager--count failed "folder marker") past))))
+        s3-manager--request-width t))
+     (lambda ()
+       (funcall done (format "folder markers could not be listed, so none were %s"
+                             past)))
+     :parse t
+     :timeout s3-manager-transfer-timeout)))
+
 ;;;; Running
 
 (defun s3-manager--copy-args (job &optional dry-run)
@@ -228,26 +318,42 @@ metadata directive, and naming it would only pin us to it."
 (defun s3-manager--copy-start (job &optional done)
   "Run JOB, refreshing both ends when it stops, either way.
 DONE replaces the refresh for a batch that refreshes once at the end,
-and is called on failure too."
-  (let ((forget
-         (lambda ()
-           ;; However a move ends: the mark is keyed by name, so a later object
-           ;; at this key would inherit it.
-           (when (s3-manager-job-move job)
-             (let ((profile (s3-manager-job-profile job))
-                   (bucket (s3-manager-job-source-bucket job))
-                   (key (s3-manager-job-source-key job)))
-               (if (s3-manager-job-recursive job)
-                   (s3-manager--forget-marks-beneath profile bucket key)
-                 (s3-manager--forget-marks
-                  profile bucket (s3-manager--parent-prefix key)
-                  (list key))))))))
+and is called on failure too.  A recursive JOB then has its folder markers
+carried across before success is announced."
+  (let* ((description (s3-manager--job-describe job))
+         (recursive (s3-manager-job-recursive job))
+         (settle
+          (lambda (ok)
+            (if done (funcall done ok) (s3-manager--after-copy job))))
+         (forget
+          (lambda ()
+            ;; However a move ends: the mark is keyed by name, so a later object
+            ;; at this key would inherit it.
+            (when (s3-manager-job-move job)
+              (let ((profile (s3-manager-job-profile job))
+                    (bucket (s3-manager-job-source-bucket job))
+                    (key (s3-manager-job-source-key job)))
+		(if (s3-manager-job-recursive job)
+                    (s3-manager--forget-marks-beneath profile bucket key)
+                  (s3-manager--forget-marks
+                   profile bucket (s3-manager--parent-prefix key)
+                   (list key))))))))
     (s3-manager--transfer
      (s3-manager--copy-args job)
-     (s3-manager--job-describe job)
+     description
      (lambda ()
        (funcall forget)
-       (if done (funcall done t) (s3-manager--after-copy job)))
+       (if (not recursive)
+           (funcall settle t)
+         (s3-manager--copy-markers
+          job
+          (lambda (trouble)
+            (if (not trouble)
+                (progn (message "S3: %s -- done" description)
+                       (funcall settle t))
+              (funcall settle nil)
+              (message "S3: %s -- %s; see %s"
+                       description trouble s3-manager--error-buffer))))))
      (lambda ()
        (funcall forget)
        ;; Also on failure: `aws s3' exits 1 or 2 having done part of the work,
@@ -262,14 +368,15 @@ and is called on failure too."
          ;; two ends are left in, which the stderr does not.
          (message
           "S3: %s stopped part-way -- %s; see %s"
-          (s3-manager--job-describe job)
+          description
           (if (s3-manager-job-move job)
               ;; `aws s3 mv' copies and deletes one object at a time, so a key
               ;; it did not reach is untouched and re-running finishes the job.
               "anything not moved is still at the source"
             "some objects were copied")
           s3-manager--error-buffer)))
-     forget)))
+     forget
+     recursive)))
 
 (defun s3-manager--copy-batch (jobs lead)
   "Offer, probe, confirm and then run JOBS.  LEAD names the operation.
@@ -565,7 +672,8 @@ The destination is asked for exactly as the transfer would ask, and the
 guards run first, so a self-move is refused here too.
 
 No overwrite check: `--dryrun' reports what would be sent, not what
-would be replaced -- the caveat `s3-manager-upload-dry-run' carries."
+would be replaced -- the caveat `s3-manager-upload-dry-run' carries.
+A recursive preview does not list folder markers."
   (interactive "P")
   (s3-manager--ensure-object-listing)
   (let ((entry (s3-manager--entry-at-point)))

@@ -437,7 +437,7 @@ advance; TARGET wins when both are given."
     (s3-manager--aws-async
      (if objects
          (s3-manager--list-objects-args)
-       (s3-manager--s3api-args "list-buckets"))
+       (s3-manager--s3api-args "list-buckets" nil))
      :profile s3-manager--profile
      :buffer origin
      :generation generation
@@ -645,18 +645,18 @@ is how `s3-manager-load-more' extends a truncated listing."
 CONTINUATION-TOKEN, when given, resumes a truncated listing.
 
 `--no-paginate' makes one invocation exactly one S3 request.  See
-`s3-manager-page-size' for why `--max-items' cannot replace `--max-keys'."
-  (apply #'s3-manager--s3api-args "list-objects-v2"
-         "--bucket" s3-manager--bucket
-         (append
-          ;; Omitted at the bucket root: an empty --prefix says nothing.
-          (unless (string-empty-p s3-manager--prefix)
-            (list "--prefix" s3-manager--prefix))
-          (list "--delimiter" "/"
-                "--no-paginate"
-                "--max-keys" (number-to-string s3-manager-page-size))
-          (when continuation-token
-            (list "--continuation-token" continuation-token)))))
+`s3-manager-page-size' for why `--max-items' cannot replace MaxKeys."
+  (s3-manager--s3api-args
+   "list-objects-v2"
+   `((Bucket . ,s3-manager--bucket)
+     ;; Omitted at the bucket root: an empty prefix says nothing.
+     ,@(unless (string-empty-p s3-manager--prefix)
+         `((Prefix . ,s3-manager--prefix)))
+     (Delimiter . "/")
+     (MaxKeys . ,s3-manager-page-size)
+     ,@(when continuation-token
+         `((ContinuationToken . ,continuation-token))))
+   "--no-paginate"))
 
 
 ;;;; Navigation

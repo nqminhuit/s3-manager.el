@@ -79,11 +79,12 @@ transfer worth leaving Emacs for is duration and duration adds up."
       (_ (user-error "Aborted")))))
 
 (defun s3-manager--transfer (args description &optional on-done on-failure
-                                  on-cancel)
+                                  on-cancel silent)
   "Run the transfer ARGS, reporting progress in the current buffer.
 DESCRIPTION names the operation in messages and error reports.  ON-DONE
 runs after it succeeds, ON-FAILURE after it fails, ON-CANCEL after it is
-cancelled -- for releasing whatever the caller set up in advance."
+cancelled -- for releasing whatever the caller set up in advance.
+SILENT leaves announcing success to ON-DONE, which has more to do first."
   (message "S3: %s..." description)
   (s3-manager--aws-async
    args
@@ -103,7 +104,7 @@ cancelled -- for releasing whatever the caller set up in advance."
                         (s3-manager--format-progress segment))
                   (force-mode-line-update))
    :on-success (lambda (_output)
-                 (message "S3: %s -- done" description)
+                 (unless silent (message "S3: %s -- done" description))
                  (when on-done (funcall on-done)))
    :on-error (lambda (err)
                (s3-manager--report-error err description)
@@ -169,7 +170,7 @@ the object the user thinks it is."
 
 (defun s3-manager--head-object-args (bucket key)
   "Return the `head-object' arguments probing KEY in BUCKET."
-  (s3-manager--s3api-args "head-object" "--bucket" bucket "--key" key))
+  (s3-manager--s3api-args "head-object" `((Bucket . ,bucket) (Key . ,key))))
 
 (defun s3-manager--head-object (bucket key context on-present on-absent on-unknown)
   "Ask whether KEY exists in BUCKET, then take one of three branches.
@@ -252,8 +253,10 @@ given, ends the question."
 WIDTH defaults to `s3-manager-batch-jobs'.  START receives one item and a
 continuation to call when it ends, non-nil for success; items start in
 order.  FINISH receives how many failed, a START that signalled among
-them.  Unless QUIET, say how far the batch has got."
+them.  Unless QUIET, say how far the batch has got; a QUIET batch inside
+another leaves the outer one's progress alone."
   (let ((buffer (current-buffer))
+        (nested (and quiet s3-manager--batch-progress))
         (width (max 1 (or width s3-manager-batch-jobs)))
         (total (length items))
         (pending items)
@@ -261,7 +264,7 @@ them.  Unless QUIET, say how far the batch has got."
         (pumping nil) (unreported nil) (finished nil))
     (cl-labels
         ((show (progress)
-           (when (and (> total 0) (buffer-live-p buffer))
+           (when (and (> total 0) (not nested) (buffer-live-p buffer))
              (with-current-buffer buffer
                (setq s3-manager--batch-progress progress)
                (force-mode-line-update))))
@@ -311,8 +314,8 @@ them.  Unless QUIET, say how far the batch has got."
       (show (cons 0 total))
       (pump))))
 
-(defconst s3-manager--probe-width 8
-  "How many existence checks run at once.
+(defconst s3-manager--request-width 8
+  "How many small requests, such as existence checks, run at once.
 Fixed: they transfer nothing, so CLI start-up is nearly all their cost.")
 
 (defun s3-manager--probe-each (bucket keys done)
@@ -350,7 +353,7 @@ bounded and a prompt per object is not."
                                                (eq (cdr probe) state))
                                              probes))))
          (funcall done (keys-in 'existing) (keys-in 'unchecked))))
-     s3-manager--probe-width t)))
+     s3-manager--request-width t)))
 
 ;;;; Cancelling
 
