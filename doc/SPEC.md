@@ -1878,7 +1878,7 @@ Verified on this machine:
   **exit 252**, `the following arguments are required: --bucket, --key`.
 - An invented flag (`--no-such-flag x`) → **exit 252**.
 
-So the parser runs fully and rejects bad command lines offline. The one test of this kind, `s3-manager-test-argv-is-accepted-by-the-real-cli`, passes a hand-written `list-objects-v2` vector; the package's own argument builders are not fed to the CLI.
+So the parser runs fully and rejects bad command lines offline. The tests tagged `cli` feed it what the package's own argument builders return.
 
 **Limitation — the CLI's paging flags cannot be validated this way** (the package passes none of them). `--max-items`, `--page-size` and `--starting-token` are client-side options that botocore folds into a `PaginationConfig` structure, which the skeleton generator does not recognise:
 
