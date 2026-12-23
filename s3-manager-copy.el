@@ -234,11 +234,14 @@ and is called on failure too."
            ;; However a move ends: the mark is keyed by name, so a later object
            ;; at this key would inherit it.
            (when (s3-manager-job-move job)
-             (s3-manager--forget-marks
-              (s3-manager-job-profile job)
-              (s3-manager-job-source-bucket job)
-              (s3-manager--parent-prefix (s3-manager-job-source-key job))
-              (list (s3-manager-job-source-key job)))))))
+             (let ((profile (s3-manager-job-profile job))
+                   (bucket (s3-manager-job-source-bucket job))
+                   (key (s3-manager-job-source-key job)))
+               (if (s3-manager-job-recursive job)
+                   (s3-manager--forget-marks-beneath profile bucket key)
+                 (s3-manager--forget-marks
+                  profile bucket (s3-manager--parent-prefix key)
+                  (list key))))))))
     (s3-manager--transfer
      (s3-manager--copy-args job)
      (s3-manager--job-describe job)

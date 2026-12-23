@@ -329,6 +329,16 @@ mark the user never set -- one `x' would act on."
      ;; to follow a mark dropped on the object's behalf.
      (s3-manager--update-header-line))))
 
+(defun s3-manager--forget-marks-beneath (profile bucket prefix)
+  "Drop every mark in any listing at or beneath PREFIX in BUCKET under PROFILE."
+  (s3-manager--do-listings
+   profile bucket prefix
+   (lambda ()
+     (when s3-manager--marks
+       (clrhash s3-manager--marks))
+     (s3-manager--update-header-line))
+   t))
+
 (defun s3-manager--refresh-targets (profile targets)
   "Drop and re-read PROFILE's TARGETS, each listing at most once.
 Caches go first and reloads second, or a reload would re-cache a listing

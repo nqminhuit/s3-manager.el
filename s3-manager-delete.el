@@ -208,7 +208,10 @@ A failed request stops the run: its chunk and the rest stay undeleted."
   (let* ((profile s3-manager--profile)
          (bucket s3-manager--bucket)
          (uri (s3-manager--uri bucket prefix))
+         (forget (lambda ()
+                   (s3-manager--forget-marks-beneath profile bucket prefix)))
          (refresh (lambda ()
+                    (funcall forget)
                     (s3-manager--refresh-subtree profile bucket prefix)
                     (s3-manager--after-delete profile bucket (list prefix)))))
     (message "S3: deleting everything under %s..." uri)
@@ -225,10 +228,7 @@ A failed request stops the run: its chunk and the rest stay undeleted."
      :timeout s3-manager-transfer-timeout
      :name "s3-rm-recursive"
      :operation "deleting"
-     :on-cancel (lambda ()
-                  (s3-manager--forget-marks
-                   profile bucket (s3-manager--parent-prefix prefix)
-                   (list prefix)))
+     :on-cancel forget
      :on-success (lambda (_output)
                    (message "S3: deleted everything under %s" uri)
                    (funcall refresh))
