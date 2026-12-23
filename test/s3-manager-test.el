@@ -979,13 +979,14 @@ means losing the last one the CLI ever emits."
                     (lambda (segment) (push segment reported))
                     (current-buffer) 0)))
       (funcall filter nil "Completed 1 of 2\rComp")
-      (funcall filter nil "leted 2 of 2\rdownload: done\n")
-      ;; Only the last segment of each chunk is reported: the rest of the
-      ;; split line arrives whole and is what gets reported.
-      (should (equal (nreverse reported) '("Comp" "download: done"))))))
+      (funcall filter nil "leted 2 of 2\r")
+      (funcall filter nil "\ndownload: done\n")
+      ;; Each chunk reports its last segment, so the cut one shows up twice.
+      (should (equal (nreverse reported)
+                     '("Comp" "Completed 2 of 2" "download: done"))))))
 
-(ert-deftest s3-manager-test-progress-joins-a-update-split-at-its-delimiter ()
-  "A chunk ending exactly on a carriage return delimits the segment before it."
+(ert-deftest s3-manager-test-progress-chunk-may-start-at-a-delimiter ()
+  "A carriage return at the start of a chunk ends the line carried into it."
   (with-temp-buffer
     (let* ((reported nil)
            (filter (s3-manager--make-progress-filter
@@ -1830,7 +1831,10 @@ the background."
 (defun s3-manager-test--skeleton-status (argv)
   "Return the exit status of the real CLI parsing ARGV with no network access."
   (let ((s3-manager-endpoint-url nil)
-        (s3-manager-endpoint-alist nil))
+        (s3-manager-endpoint-alist nil)
+        ;; Without this the CLI looks for an EC2 metadata service first.
+        (process-environment (cons "AWS_EC2_METADATA_DISABLED=true"
+                                   process-environment)))
     (apply #'call-process "aws" nil nil nil
            (append (s3-manager--base-args nil)
                    argv
@@ -1872,19 +1876,14 @@ skeleton generator rejects with exit 252.  The listing's own
                      "head-object"
                      '((Bucket . "example") (Key . "p/") (NoSuchParam . "x")))))))
 
-
 (ert-deftest s3-manager-test-cli-takes-dash-and-file-keys-in-json ()
   "Keys the CLI would read as an option or a file are accepted inside the JSON.
 Only `--generate-cli-skeleton' runs, so no endpoint or credentials are used."
   :tags '(cli)
   (skip-unless (executable-find "aws"))
-  (let ((s3-manager-endpoint-url nil)
-        (s3-manager-endpoint-alist nil))
-    (dolist (key '("-foo" "file:///nonexistent"))
-      (should (= 0 (apply #'call-process "aws" nil nil nil
-                          (append (s3-manager--base-args nil)
-                                  (s3-manager--head-object-args "media" key)
-                                  '("--generate-cli-skeleton" "output"))))))))
+  (dolist (key '("-foo" "file:///nonexistent"))
+    (should (= 0 (s3-manager-test--skeleton-status
+                  (s3-manager--head-object-args "media" key))))))
 
 
 ;;;; Profile discovery and selection
@@ -2674,10 +2673,10 @@ this silently."
       (setq s3-manager--bucket "media"
             s3-manager--prefix "")
       (let ((argv (s3-manager--list-objects-args)))
-	(should (equal (seq-take argv 2) '("s3api" "list-objects-v2")))
-	(should (equal (s3-manager-test--parameters argv)
+        (should (equal (seq-take argv 2) '("s3api" "list-objects-v2")))
+        (should (equal (s3-manager-test--parameters argv)
                        '((Bucket . "media") (Delimiter . "/") (MaxKeys . 1000))))
-	(should (equal (last argv 3) '("--no-paginate" "--output" "json"))))
+        (should (equal (last argv 3) '("--no-paginate" "--output" "json"))))
       (setq s3-manager--prefix "videos/2026/")
       (should (equal (s3-manager-test--parameters (s3-manager--list-objects-args))
                      '((Bucket . "media") (Prefix . "videos/2026/")
@@ -2697,12 +2696,12 @@ and prefixes together."
             s3-manager--prefix "")
       (let* ((args (s3-manager--list-objects-args "TOK"))
              (params (s3-manager-test--parameters args)))
-	(should-not (member "--max-items" args))
-	(should-not (member "--page-size" args))
-	(should-not (member "--starting-token" args))
-	(should (member "--no-paginate" args))
-	(should (equal (alist-get 'MaxKeys params) 250))
-	(should (equal (alist-get 'ContinuationToken params) "TOK"))))))
+        (should-not (member "--max-items" args))
+        (should-not (member "--page-size" args))
+        (should-not (member "--starting-token" args))
+        (should (member "--no-paginate" args))
+        (should (equal (alist-get 'MaxKeys params) 250))
+        (should (equal (alist-get 'ContinuationToken params) "TOK"))))))
 
 (ert-deftest s3-manager-test-truncated-listing-is-flagged ()
   (with-temp-buffer
@@ -3091,8 +3090,8 @@ and no Emacs file browser behaves that way."
       (setq s3-manager--bucket "media" s3-manager--prefix "")
       (let ((params (s3-manager-test--parameters
                      (s3-manager--list-objects-args "TOKEN123"))))
-	(should (equal (alist-get 'ContinuationToken params) "TOKEN123"))
-	(should (equal (alist-get 'MaxKeys params) 1000)))
+        (should (equal (alist-get 'ContinuationToken params) "TOKEN123"))
+        (should (equal (alist-get 'MaxKeys params) 1000)))
       ;; Absent when there is nothing to resume from.
       (should-not (alist-get 'ContinuationToken
                              (s3-manager-test--parameters
@@ -5727,7 +5726,7 @@ overwrite."
 
 (ert-deftest s3-manager-test-upload-refuses-an-unreadable-file ()
   "A file the user cannot read is refused before any transfer is attempted."
-  (skip-when (eql (user-uid) 0))
+  (skip-unless (/= (user-uid) 0))
   (let ((path (make-temp-file "s3-unreadable" nil ".txt" "x\n")))
     (unwind-protect
         (progn
