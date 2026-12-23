@@ -7365,7 +7365,7 @@ what DONE received, or `none' when it was never called."
 OUTCOME is `success', `failure' or `cancel'; the transfer is stubbed."
   (cl-letf (((symbol-function 's3-manager--reload) #'ignore)
             ((symbol-function 's3-manager--transfer)
-             (lambda (_args _description &optional on-done on-failure on-cancel)
+             (lambda (_args _description &optional on-done on-failure on-cancel _silent)
                (pcase outcome
                  ('success (funcall on-done))
                  ('failure (funcall on-failure))
@@ -8087,8 +8087,8 @@ open, which is what a parallel driver would trip."
           (let ((records (s3-manager-test--argv-records argv-file)))
             (should (= 2 (length records)))
             (dolist (r records)
-              (should (member "backup" r))
-              (should-not (member "media" r)))
+              (should (equal "backup"
+                             (alist-get 'Bucket (s3-manager-test--parameters r)))))
             ;; Both absent, so neither is reported as existing.
             (should (equal done '(nil nil)))))
       (delete-file argv-file))))
