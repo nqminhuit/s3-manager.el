@@ -847,15 +847,13 @@ Every render places point in the buffer and in every window showing it, on any f
 ### 8.4 Header line
 
 ```
-s3://media/videos/2026/                     production      1000 shown  +more
+ prud  4 entries  2 marked, 1 flagged   s3://media/videos/2026/
+ prud  first 1000 by name, + for more   …deo/videos/2026/
 ```
 
-Showing profile, bucket, prefix, count, and whether more pages exist — and,
-when anything is marked, what the marks add up to:
+Profile, then status or count and whether more pages exist, then what the marks add up to when anything is marked, and the path last: a long path must not push the rest out of an 80-column window. A path that does not fit is cut from the left with `…`, keeping its deepest part. Only the path is computed with `:eval` (`s3-manager--header-path`), since the fit depends on the window; the rest is precomputed, because counting marks is linear in the number of rows. The cut happens before `%` is quoted, so a `%%` is never halved. The bucket list shows `buckets` in place of the path.
 
-```
- prud  s3://media/videos/2026/   4 entries  2 marked, 1 flagged
-```
+A truncated listing reads `first N by name` rather than `N entries`: S3 returns names in order, so the default newest-first sort only orders what is loaded.
 
 Counted through `s3-manager--entries-marked`, the reader every batch command
 uses, rather than over the hash table: a mark whose object has gone from the
@@ -878,7 +876,7 @@ Running operations are shown in the mode line, not here: ` [TEXT]` for one, ` [N
   (setq tabulated-list-format
         [("Name"     48 t)
          ("Size"     10 s3-manager--sort-by-size :right-align t)
-         ("Modified" 20 t)])
+         ("Modified (UTC)" 20 t)])
   (setq tabulated-list-padding 2)          ; mark column, as in package-menu
   (setq-local revert-buffer-function #'s3-manager--revert)
   (setq-local mode-line-process '(:eval (s3-manager--mode-line-status)))  ; §8.4
@@ -889,7 +887,7 @@ Running operations are shown in the mode line, not here: ` [TEXT]` for one, ` [N
 
 The sort key is not set here: each buffer kind defaults its own, on first
 render only, so a user's re-sort survives a revert.
-`s3-manager--object-buffer` defaults to `("Modified" . t)`, newest first;
+`s3-manager--object-buffer` defaults to `("Modified (UTC)" . t)`, newest first;
 `s3-manager--bucket-buffer` defaults to `("Name" . nil)`.
 
 Reversing a sort makes `tabulated-list-mode` call the column's sorter with
@@ -916,7 +914,7 @@ unbounded field here — S3 keys are routinely long and bucket names run to 63
 characters — so Name is the **last** column in both layouts:
 
 ```
-       Size Modified   Name
+       Size Modified (UTC)    Name
     92 MiB 2026-09-03 14:07:31  20260809_095247.mp4
    110 MiB 2026-09-03 09:52:05  TheWisdomOfFatherBrown.TheDuelOfDrHirsch.final.mp4
    2.8 MiB 2026-09-02 20:15:44  a.png
@@ -935,7 +933,7 @@ the Size column by up to nine places from row to row.
 **Rejected alternative: a `Type` column holding `DIR`/`FILE`.** It spends eight
 columns of a width-constrained table to encode one bit. Instead, directories are rendered with a trailing `/`
 and the `s3-manager-directory` face (inheriting `dired-directory`), exactly as
-Dired does. Size and Modified render as `-` for directories.  Modified shows the full
+Dired does. Size and Modified (UTC) render as `-` for directories.  Modified (UTC) shows the full
 timestamp to the second -- date alone cannot distinguish same-day objects.
 
 ### 9.2 Entry IDs
@@ -1196,9 +1194,10 @@ and preserved CRs *look* stripped.
 | `g r` | `s3-manager-refresh` | invalidate cache for this prefix and re-list |
 | `g g` | `s3-manager-beginning-of-listing` | first row, skipping the column header |
 | `+` | `s3-manager-load-more` | fetch the next page, or N pages with a numeric prefix |
+| `M-+` | `s3-manager-create-directory` | create a folder under the current prefix |
 | `C` | `s3-manager-copy` | copy to the other window: Dired, or nothing there, → download; an S3 listing → server-side (§11.10) |
 | `c` | `s3-manager-copy-to` | copy to a prompted S3 location (§11.10) |
-| `r` | `s3-manager-rename` | rename, or move elsewhere in S3 (§11.10) |
+| `r` / `R` | `s3-manager-rename` | rename, or move elsewhere in S3 (§11.10); `R` as in Dired |
 
 `C`, `c`, `r` and the downloads read `s3-manager--marked-entries`: the marked
 objects, or the entry at point when nothing is marked. `x` reads the flags and
@@ -1214,6 +1213,7 @@ only the flags. See §9.3.1 for why those are not the same set.
 | `n` / `p` | next / previous line | |
 | `!` | `s3-manager-show-errors` | display the accumulated failure reports (§12) |
 | `C-c C-k` | `s3-manager-cancel` | cancel the operations running from this buffer (§4.6.1) |
+| `S` | `tabulated-list-sort` | sort by the column at point |
 | `q` | `quit-window` | |
 
 Unbound, `M-x` only: `s3-manager-upload-dry-run`,
@@ -1225,17 +1225,21 @@ Unbound, `M-x` only: `s3-manager-upload-dry-run`,
 `s3-manager-list-profiles`,
 `s3-manager-view` (what `RET` dispatches to for a small object, §11.7).
 
-That is 31 interactive commands in all, `s3-manager` and `s3-manager-mode`
+That is 32 interactive commands in all, `s3-manager` and `s3-manager-mode`
 included — the surface §17 says a 1.0 would freeze.
 
 `RET` on an object **views** it; it does not download. A `RET` that silently
 starts a multi-gigabyte download is a footgun, and spending the most valuable
 key on the map to duplicate `C` would waste it.
 
+The `S3` menu (`easy-menu-define`) offers these and the unbound commands, except the two Dired ones; cancel is greyed out when nothing is running.
+
+**Evil.** Evil's state maps outrank a major-mode map, so Evil is given an overriding map. It holds only the package's own bindings plus `q` and `S`, rebuilt from `s3-manager-mode-map` so that a user's additions are included; the keys inherited from `tabulated-list-mode` and `special-mode` (`h`, `0`, `?`, `n`, `p`, `SPC` and so on) stay Evil's. It is stored under `[override-state]` behind a `menu-item` filter, so `describe-mode` and `where-is` do not list it a second time.
+
 **`g` is a prefix, not a command.** `evil-collection` gives Dired that shape --
 `gr` reverts, `gg` is left to Evil -- and binding `g` itself would swallow
-`gg`, since this map is registered as overriding and beats Evil's own state
-maps, an inherited `g` from `special-mode` included. (Overriding does *not*
+`gg`, since these keys are registered as overriding and beat Evil's own state
+maps. (Overriding does *not*
 beat everything: see §18.9 for the one thing it loses to.) `gg` is bound rather than
 left to Evil, and it is `s3-manager-beginning-of-listing` rather than
 `beginning-of-buffer` or `evil-goto-first-line`. Both of those go to line 1,
@@ -2161,7 +2165,7 @@ responses.
 - Directories sort before objects under every sort column.
 - Directories still sort first when any column's sort is reversed.
 - `s3-manager--sort-by-size` orders correctly with nil sizes present.
-- A fresh object-listing buffer defaults to Modified, reversed (newest first);
+- A fresh object-listing buffer defaults to Modified (UTC), reversed (newest first);
   a fresh bucket-list buffer defaults to Name, ascending.
 
 **Argv construction** — assert the exact list for each of:
@@ -2385,7 +2389,7 @@ They are listed so that "covered" is never mistaken for "tried".
 | ~~0.5.0~~ | ~~General marks~~ | **Shipped** — §9.3, §9.3.1 |
 | 0.6.0 | Idle-based transfer watchdog, and the cleanup defects on the same code path | Partly — see §11.8; the current answer is no timeout at all |
 | 0.7.0 | Close the live verification debt | Yes — §16 already names every item; what is missing is having run them |
-| 1.0.0 | Stable public API | Partly — §10 names the 31 commands and the 13 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
+| 1.0.0 | Stable public API | Partly — §10 names the 32 commands and the 13 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
 | ~~post-1.0~~ | ~~Concurrent transfer queue~~ | **Shipped** — §9.3.2 |
 | post-1.0 | Metadata, versions, ACL | Partly — needs extra columns; `s3api head-object` is already used by the upload probe |
 
@@ -2652,7 +2656,7 @@ which is a common Vim-user arrangement.
 | Key in an S3 buffer | `(key-binding …)` |
 |---|---|
 | `m` | **a prefix keymap** — `s3-manager-mark` unreachable |
-| `d` `x` `u` `U` `C` `c` `r` `P` `D` `!` `RET` `^` `+` `g g` `g r` `n` `p` `q` | ours, all 18 correct |
+| `d` `x` `u` `U` `C` `c` `r` `P` `D` `!` `RET` `^` `+` `g g` `g r` `n` `p` `q` | ours, all 18 correct (`n` and `p` have since been left to Evil) |
 
 **A *prefix* keymap in `global-map`'s Evil auxiliary map outranks a *complete*
 binding in an overriding major-mode map.** `evil-make-overriding-map` buys
