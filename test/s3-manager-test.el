@@ -6741,7 +6741,7 @@ The sweep on `kill-emacs-hook' is the only thing left to recover it."
             (should buffer-read-only)
             (should (equal (buffer-string) "hello from s3\n"))
             (should (equal (buffer-name) "a.txt"))
-            (should (string-match-p "s3://media/a\\.txt" (s3-manager-test--header)))
+            (should (string-match-p "s3://media/a\\.txt" header-line-format))
             (should s3-manager--view-file)))
       (when (buffer-live-p view-buffer) (kill-buffer view-buffer))
       (delete-file argv-file))))
