@@ -164,6 +164,7 @@ off screen -- state nobody can see must not be state a command acts on."
   ;; its own layout.  The variable is buffer-local, so they cannot interfere.
   (setq tabulated-list-padding 2)  ; reserved for Dired-style marks
   (setq s3-manager--marks (make-hash-table :test #'equal))
+  (setq-local tabulated-list-printer #'s3-manager--print-row)
   ;; Column titles go in the buffer, not the header line, which this mode
   ;; spends on the profile, the s3:// path and the status.  See §9.3.3.
   (setq-local tabulated-list-use-header-line nil)
@@ -218,7 +219,7 @@ whole listing is replaced, so moving up supplies the row explicitly."
     (setq s3-manager--restore-target nil
           s3-manager--restore-key nil)
     (tabulated-list-print (null target))
-    (s3-manager--apply-marks)
+    (setq s3-manager--rows-stale nil)
     (cond (target (s3-manager--goto-entry target))
           (key (s3-manager--goto-key key)))))
 
@@ -289,6 +290,10 @@ advance; TARGET wins when both are given."
                      #'s3-manager--render-objects
                    #'s3-manager--render-buckets)
      :on-error (lambda (err)
+                 ;; A failed listing must not leave another prefix's rows up.
+                 (when s3-manager--rows-stale
+                   (tabulated-list-print)
+                   (setq s3-manager--rows-stale nil))
                  (s3-manager--set-status 'error)
                  (s3-manager--report-error err context)))))
 
@@ -322,10 +327,13 @@ the bucket."
     (user-error "Not an S3 Manager buffer"))
   (unless s3-manager--bucket
     (user-error "The bucket list is never paginated"))
-  (unless s3-manager--next-token
-    (user-error "Listing is already complete"))
   (when (eq s3-manager--status 'loading)
     (user-error "Still loading"))
+  (unless s3-manager--next-token
+    (user-error "%s" (if (eq s3-manager--status 'error)
+                         (substitute-command-keys
+                          "Listing failed; \\[s3-manager-refresh] retries")
+                       "Listing is already complete")))
   (let ((token s3-manager--next-token)
         (origin (current-buffer)))
     ;; Not `s3-manager--cancel': that advances the generation and there is
@@ -589,6 +597,18 @@ With ADVANCE, move down a line afterwards.  The one place that knows how
 a mark renders."
   (tabulated-list-put-tag (if mark (char-to-string mark) "") advance))
 
+(defun s3-manager--print-row (id cols)
+  "Print the row for ID and COLS, then its mark.
+The `tabulated-list-printer', so every repaint path keeps the marks."
+  (let ((start (point)))
+    (tabulated-list-print-entry id cols)
+    ;; Bucket-list ids are plain strings and carry no mark.
+    (when-let* (((s3-manager-entry-p id))
+                (mark (gethash (s3-manager-entry-key id) s3-manager--marks)))
+      (save-excursion
+        (goto-char start)
+        (s3-manager--put-tag mark)))))
+
 (defun s3-manager--entries-marked (mark)
   "Return the objects carrying MARK, in listing order.
 Directories are filtered out rather than merely never marked: a
@@ -616,19 +636,6 @@ whatever it is, a prefix included."
   (or (s3-manager--entries-marked s3-manager--mark-char)
       (list (s3-manager--entry-at-point))))
 
-(defun s3-manager--apply-marks ()
-  "Re-apply marks to the buffer after a repaint."
-  (when (and s3-manager--marks (> (hash-table-count s3-manager--marks) 0))
-    (save-excursion
-      (goto-char (point-min))
-      (while (not (eobp))
-        (let ((id (tabulated-list-get-id)))
-          (when (s3-manager-entry-p id)
-            (when-let* ((mark (gethash (s3-manager-entry-key id)
-                                       s3-manager--marks)))
-              (s3-manager--put-tag mark))))
-        (forward-line 1)))))
-
 (defun s3-manager--clear-marks ()
   "Forget every mark in this buffer.
 Called whenever the prefix changes: carrying marks into another listing
@@ -637,9 +644,14 @@ would leave invisible ones that `x' would still act on."
   (s3-manager--update-header-line))
 
 (defun s3-manager--set-prefix (prefix)
-  "Show PREFIX in this buffer, discarding marks that belonged to the old one."
+  "Show PREFIX in this buffer, discarding what belonged to the old one."
   (unless (equal prefix s3-manager--prefix)
-    (s3-manager--clear-marks))
+    (s3-manager--clear-marks)
+    ;; The buffer is not erased: old rows stay readable while loading.
+    (setq s3-manager--entries nil
+          s3-manager--next-token nil
+          tabulated-list-entries nil
+          s3-manager--rows-stale t))
   (setq s3-manager--prefix prefix))
 
 (defun s3-manager--markable-entry-at-point ()
@@ -713,7 +725,9 @@ The transfer commands act on this mark; `s3-manager-execute' does not."
   "Return the entry on the current line, or signal a `user-error'.
 The only supported way to obtain one: a placeholder row carries a nil
 id, and every command must refuse it."
-  (or (tabulated-list-get-id)
+  (when (and s3-manager--rows-stale (eq s3-manager--status 'loading))
+    (user-error "Still loading"))
+  (or (and (not s3-manager--rows-stale) (tabulated-list-get-id))
       (user-error "No S3 entry on this line")))
 
 (provide 's3-manager-ui)

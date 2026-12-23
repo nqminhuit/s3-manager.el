@@ -302,6 +302,9 @@ The source of truth; `tabulated-list-entries' is derived from it.")
 (defvar-local s3-manager--next-token nil
   "Opaque continuation token for the next page, or nil when complete.")
 
+(defvar-local s3-manager--rows-stale nil
+  "Non-nil while the rows on screen belong to a prefix the buffer has left.")
+
 (defvar-local s3-manager--history nil
   "Stack of (PREFIX . ENTRY) recording the way down to here.
 PREFIX is the prefix being left and ENTRY is the row point was on, so
@@ -390,6 +393,11 @@ collide on the stand-in."
 
 
 ;;;; Rendering helpers
+
+(defun s3-manager--name-some (names)
+  "Join the first three NAMES, with an ellipsis when there are more."
+  (string-join (append (seq-take names 3) (and (nthcdr 3 names) '("…")))
+               ", "))
 
 (defun s3-manager--format-date (timestamp)
   "Return the calendar date of ISO-8601 TIMESTAMP, or \"-\" if absent.
