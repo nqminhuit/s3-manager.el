@@ -102,16 +102,22 @@ contain.  The result is one argv element, never shell input."
          (s3-manager--delete-finished deleted errors))))))
 
 (defun s3-manager-execute ()
-  "Delete the objects marked in this buffer."
+  "Delete the objects flagged in this buffer."
   (interactive)
   (unless s3-manager--bucket
     (user-error "Not an object listing"))
-  (let* ((keys (s3-manager--marked-keys))
+  (let* ((entries (s3-manager--entries-marked s3-manager--delete-char))
+         (keys (mapcar #'s3-manager-entry-key entries))
          (count (length keys)))
     (when (zerop count)
-      (user-error "No objects are marked"))
-    (unless (y-or-n-p (format "Delete %d object%s? "
-                              count (if (= count 1) "" "s")))
+      (user-error "%s" (substitute-command-keys
+                        "Nothing flagged for deletion; \\[s3-manager-mark-delete] flags")))
+    (unless (y-or-n-p
+             (format "Delete %d object%s from %s (%s)? "
+                     count (if (= count 1) "" "s")
+                     (s3-manager--s3-uri s3-manager--prefix)
+                     (s3-manager--name-some
+                      (mapcar #'s3-manager-entry-display-name entries))))
       (user-error "Deletion aborted"))
     (message "S3: deleting %d object%s..." count (if (= count 1) "" "s"))
     ;; delete-objects takes at most 1000 keys per call.

@@ -946,7 +946,7 @@ A sorter is *required* for Size: the displayed value is a human-readable string
 `tabulated-list-padding` of 2 reserves the left margin; marks are written with
 `tabulated-list-put-tag`. The authoritative record is `s3-manager--marks` (a
 hash table keyed by S3 key), so marks survive a re-sort and a partial re-render.
-After any repaint, marks are reapplied from the hash table.
+The mode's `tabulated-list-printer`, `s3-manager--print-row`, writes each row's mark from the hash table, so every repaint keeps the marks, including a re-sort or a column resize that calls `tabulated-list-print` directly.
 
 **There are two marks, and the hash value is the tag character itself** —
 `s3-manager--mark-char` (`*`) or `s3-manager--delete-char` (`D`), never a type
@@ -984,8 +984,8 @@ Two constraints, both verified:
   reflowing every column, which is what 0.5.0 then did.
 - **Do not use `tabulated-list-print`'s `UPDATE` argument to preserve marks.**
   Its own documentation warns that tags are *not* removed from entries that
-  haven't changed, so it leaves stale marks on rows. Erase and reapply from the
-  hash — that is the only correct order.
+  haven't changed, so it leaves stale marks on rows. Erase, and let the printer
+  write marks from the hash.
 
 Marks live in the hash rather than in a struct slot because entry structs are
 `tabulated-list` IDs compared with `equal`, and `equal` on records is structural
@@ -1085,6 +1085,8 @@ Starting a listing sets `s3-manager--status` to `loading` and updates the header
 line to show `Loading…`; the previous contents remain visible and readable until
 the new data arrives, rather than blanking the buffer. On arrival,
 `tabulated-list-print` is called with `REMEMBER-POS` non-nil.
+
+When the prefix changes, the old rows stay readable but cannot be acted on: entries and continuation token are dropped at once, and `s3-manager--entry-at-point` refuses while `s3-manager--rows-stale` is set. If the listing fails, those rows are blanked. A failed refresh of the same prefix keeps its rows.
 
 ### 9.5 Transfer progress
 
@@ -1378,6 +1380,7 @@ download has no `s3api` equivalent worth writing, so `s3` is already in use.
 Destination is prompted with `read-file-name`, defaulting to
 `(expand-file-name display-name s3-manager-download-directory)`. Existing files
 prompt for confirmation before being overwritten — `s3 cp` will not ask.
+Recursive download asks too (§11.5).
 
 **One object and several take different prompts, and that is deliberate.** One
 is asked for with `read-file-name`, so it can be renamed on the way down.
@@ -1451,6 +1454,8 @@ read by `s3-manager--read-local-directory` and created if absent, after
 confirmation — and after the offer (§11.11), so a handed-over command leaves
 nothing behind.
 
+When the destination already exists and is not empty, the question is instead a `yes-or-no-p`: `<dir> is not empty.  Replace files there that have the same names?` Only one of the two questions is ever asked.
+
 **A remote destination is refused, on both this path and the batch.** `aws`
 cannot write to a TRAMP path, and `file-directory-p` on one opens a connection,
 so the check has to precede any predicate that would touch it. Not
@@ -1490,7 +1495,7 @@ The response contains both a `Deleted` array and an `Errors` array. The `Errors`
 array must be checked on success and reported; ignoring it is a silent
 data-integrity bug.
 
-Confirmation prompt: `Delete 3 objects? (y or n)`.
+Confirmation prompt: `Delete 4 objects from s3://media/videos/ (a.mp4, b.mp4, c.mp4, …)? (y or n)`, naming at most three display names. With nothing flagged, `x` refuses with `Nothing flagged for deletion; d flags`.
 
 **Recursive** (`D` on a directory):
 
@@ -1546,7 +1551,7 @@ aws s3api head-object --bucket BUCKET --key PREFIX/name  (existence probe)
 
 `P` uploads into the listing's own prefix under the source's leaf name,
 regardless of where point is. A directory goes recursively after a typed `yes`,
-the same bar as a recursive delete.
+the same bar as a recursive delete: `Recursively upload everything under DIR to URI, replacing existing objects unchecked?`
 
 **The trailing slash on a recursive destination is load-bearing.** Measured:
 `s3 cp DIR s3://B/PREFIX --recursive` maps `DIR/a.txt` onto `PREFIX/a.txt` and
@@ -1575,6 +1580,8 @@ so `y-or-n-p` there re-enters the minibuffer from an arbitrary place. The
 probe's callbacks classify only; a zero-second timer does the prompting, as
 `s3-manager--profiles-resolved` already does for the profile prompt. Both
 branches take the hop, so ordering does not depend on the answer.
+
+Such a prompt can appear while the user is typing elsewhere, and `y-or-n-p` takes Space as yes, so every delayed prompt (overwrite, failed check, batch) needs a typed answer (`s3-manager--confirm-late`). Prompts asked directly from a key press keep `y-or-n-p`.
 
 **Symlinks are followed**, the CLI's default, and it does not detect cycles. A
 link beside its own target uploads the same file twice — observed. Silently
@@ -1642,7 +1649,9 @@ install.
 or the file at point when none are marked, into the S3 listing in the other
 window.
 
-- **One confirmation for the batch**, naming the keys that already exist. A
+- **One confirmation for the batch**, typed, counting files and directories
+  apart and naming the keys that already exist; with a directory it says that
+  existing objects under directories are replaced unchecked. A
   probe per file is bounded and cheap beside the transfer; a prompt per file is
   not. Probes are sequential, so the question is reproducible.
 - **Remote sources are refused** before anything starts: `aws` cannot read a
@@ -1739,8 +1748,8 @@ ends are in, because the CLI's stderr does not.
 
 **Confirmation matches the damage.** A single object is probed and the existing
 destination named with its size and date, exactly as an upload is. A prefix
-takes a typed `yes` naming both URIs — and, for a move, saying that the
-originals are deleted. A prefix is not probed: one `head-object` per key is
+takes a typed `yes` naming both URIs and saying that existing objects are
+replaced unchecked — and, for a move, that the originals are deleted. A prefix is not probed: one `head-object` per key is
 unbounded, which §11.8 already rejected for the recursive upload, and
 `s3-manager-copy-dry-run` is the answer instead.
 
@@ -2223,8 +2232,9 @@ Each release is complete when this runs end to end against a real endpoint.
 6. `^` → back at `videos/`, **with point on `old.mp4`**.
 7. `C` on `2026/`, with no other window → destination prompt → the whole
    prefix downloads.
-8. `d` `d` `d` on three objects, `x` → `Delete 3 objects?` → confirm → one
-   `delete-objects` call → buffer refreshes without them.
+8. `d` `d` `d` on three objects, `x` → `Delete 3 objects from s3://media/videos/
+   (a, b, c)?` → confirm → one `delete-objects` call → buffer refreshes without
+   them.
 9. `D` on `videos/` → `yes-or-no-p` requiring the full word → recursive delete.
 10. In a bucket with more than 1000 keys under one prefix: the first page
     renders promptly, the footer offers `+`, and `+` appends the next page.

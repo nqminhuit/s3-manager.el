@@ -1,0 +1,16 @@
+{
+    "IsTruncated": true,
+    "CommonPrefixes": [
+        {"Prefix": "images/"}
+    ],
+    "Contents": [
+        {"Key": "a.txt", "LastModified": "2026-09-01T00:00:00+00:00", "Size": 10, "StorageClass": "STANDARD"}
+    ],
+    "Name": "media",
+    "Prefix": "",
+    "Delimiter": "/",
+    "MaxKeys": 2,
+    "KeyCount": 2,
+    "NextContinuationToken": "tok-1",
+    "EncodingType": "url"
+}

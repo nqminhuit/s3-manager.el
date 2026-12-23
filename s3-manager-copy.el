@@ -291,10 +291,8 @@ offer, probe, confirm, run."
           origin
           (lambda ()
             ;; One question for the batch: a probe per object is bounded, a
-            ;; prompt per object is not.  `y-or-n-p' even for a move, as `x'
-            ;; asks: the destruction is bounded and counted, and `yes-or-no-p'
-            ;; is reserved for the recursive forms.
-            (unless (y-or-n-p
+            ;; prompt per object is not.  Typed, as it arrives after the probes.
+            (unless (s3-manager--confirm-late
                      (s3-manager--batch-question lead existing unchecked))
               (user-error "%s" (s3-manager--job-aborted (car jobs))))
             (s3-manager--run-copies jobs))
@@ -326,7 +324,7 @@ objects in backup/videos/ means saying so at the prompt."
         ;; No command offer for a recursive job: it is about to demand a typed
         ;; `yes', and two questions for one action is worse than not offering.
         (unless (yes-or-no-p
-                 (format "Recursively %s everything under %s to %s%s? "
+                 (format "Recursively %s everything under %s to %s, replacing existing objects unchecked%s? "
                          (s3-manager--job-verb job)
                          (s3-manager--job-source-uri job)
                          (s3-manager--job-uri job)
@@ -357,7 +355,7 @@ not be the one on screen."
        (s3-manager--copy-start job))
      (lambda () (s3-manager--copy-start job))
      (lambda ()
-       (unless (y-or-n-p
+       (unless (s3-manager--confirm-late
                 (format "Could not check whether %s exists.  %s anyway? "
                         uri (s3-manager--job-verb job t)))
          (user-error "%s" (s3-manager--job-aborted job)))

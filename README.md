@@ -207,8 +207,7 @@ The symptom when the binding loses is not an error — `C` is simply
 
 ### Worth knowing
 
-- **Uploads ask before replacing.** S3 overwrites silently, so `P` checks first
-  and names the existing object's size and date. Run
+- **Uploads ask before replacing a file's object, but a directory is not checked.** S3 overwrites silently, so `P` on a file checks first and names the existing object's size and date; a recursive upload or copy replaces existing objects unchecked, and says so when it asks. Run
   `M-x s3-manager-upload-dry-run` on anything with symlinks in it — they are
   followed, and the preview is what shows you that.
 - **Marking follows Dired.** `d`/`x` separates flagging from executing, and `m`

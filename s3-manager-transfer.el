@@ -223,6 +223,16 @@ be a directory nobody meant with the bytes already in it."
       (user-error "Download aborted"))
     (make-directory directory t)))
 
+(defun s3-manager--ensure-recursive-destination (directory)
+  "Ask before a recursive download into DIRECTORY replaces or creates anything."
+  (if (and (file-directory-p directory)
+           (not (directory-empty-p directory)))
+      (unless (yes-or-no-p
+               (format "%s is not empty.  Replace files there that have the same names? "
+                       (abbreviate-file-name directory)))
+        (user-error "Download aborted"))
+    (s3-manager--ensure-local-directory directory)))
+
 (defun s3-manager--check-download-leaves (entries)
   "Signal unless every entry in ENTRIES can be written under its own name.
 A batch names no destination out loud, so a key like \"backups/~root\"
@@ -240,9 +250,7 @@ reaches them, and shows the path first."
                            (s3-manager-entry-display-name entry))))
                        entries)))
     (user-error "Cannot write %s under its own name; download %s singly"
-                (string-join (mapcar #'s3-manager-entry-key
-                                     (seq-take unsafe 3))
-                             ", ")
+                (s3-manager--name-some (mapcar #'s3-manager-entry-key unsafe))
                 (if (cdr unsafe) "them" "it"))))
 
 (defun s3-manager--check-download-collisions (jobs directory)
@@ -358,7 +366,7 @@ Marks survive -- the objects are still there, as after `dired-do-copy'."
         (when (s3-manager--offer-command args description 'unbounded)
           ;; After the offer, so handing the command over does not leave a
           ;; directory behind for a transfer that never ran here.
-          (s3-manager--ensure-local-directory destination)
+          (s3-manager--ensure-recursive-destination destination)
           (s3-manager--transfer args description))))))
 
 (defun s3-manager--upload-key-name (source)
@@ -453,7 +461,7 @@ With RECURSIVE, SOURCE is a directory and its whole tree is sent.  DONE
 replaces the refresh for a batch that refreshes once at the end, and is
 called on failure too."
   ;; Re-checked rather than trusted from the prompt: a head-object round trip
-  ;; and an unbounded `y-or-n-p' sit between the two.
+  ;; and an unbounded prompt sit between the two.
   (unless (file-readable-p source)
     (user-error "%s is no longer readable" source))
   (let ((finish (lambda (ok)
@@ -491,6 +499,12 @@ is easy to miss."
                (s3-manager--local-error context (error-message-string err))
                (downcase context))))))))))
 
+(defun s3-manager--confirm-late (question)
+  "Ask QUESTION, requiring a typed answer.
+For prompts run by `s3-manager--prompt-later': they can appear while the
+user is typing elsewhere, and `y-or-n-p' takes a stray Space as yes."
+  (yes-or-no-p question))
+
 (defun s3-manager--head-object-absent-p (err)
   "Return non-nil when ERR is `head-object' reporting that the key is absent.
 An allowlist, never a denylist: 403 is a permission error and 255 an
@@ -508,7 +522,7 @@ string, so it is identical across S3-compatible endpoints."
 Signals a `user-error' reading ABORTED, by default \"Upload aborted\",
 when the answer is no.  The service's own size and date are shown: they
 are what says whether this is the object the user thinks it is."
-  (unless (y-or-n-p
+  (unless (s3-manager--confirm-late
            (format "%s already exists (%s, modified %s).  Overwrite? "
                    uri
                    (s3-manager--format-size
@@ -571,7 +585,7 @@ rather than asking, and is not available at the version required here."
        (funcall start))
      start
      (lambda ()
-       (unless (y-or-n-p
+       (unless (s3-manager--confirm-late
                 (format "Could not check whether %s exists.  Upload anyway? "
                         uri))
          (user-error "Upload aborted"))
@@ -596,7 +610,7 @@ directory goes recursively, after a typed confirmation."
           ;; objects is about to be written with no per-key overwrite check,
           ;; and that must not ride on a single keystroke.
           (unless (yes-or-no-p
-                   (format "Recursively upload everything under %s to %s%s? "
+                   (format "Recursively upload everything under %s to %s%s, replacing existing objects unchecked? "
                            (abbreviate-file-name source) uri
                            (if s3-manager-upload-follow-symlinks
                                " (following symlinks)" "")))
@@ -674,18 +688,33 @@ object is not."
            (s3-manager--probe-each bucket rest existing (cons key unchecked)
                                    done)))))))
 
-(defun s3-manager--batch-question (lead existing unchecked)
+(defun s3-manager--batch-question (lead existing unchecked &optional note)
   "Return the one confirmation covering a batch.
 LEAD names the operation and its destination; EXISTING and UNCHECKED are
 what `s3-manager--probe-each' found.  Only three overwrite victims are
-named -- a prompt that scrolls is a prompt nobody reads."
+named -- a prompt that scrolls is a prompt nobody reads.  NOTE, when
+given, ends the question."
   (concat lead
           (when existing
             (format ", overwriting %d (%s)" (length existing)
-                    (string-join (seq-take existing 3) ", ")))
+                    (s3-manager--name-some existing)))
           (when unchecked
             (format ", %d unchecked" (length unchecked)))
+          note
           "? "))
+
+(defun s3-manager--upload-counts (sources)
+  "Describe SOURCES as a count of files and of directories."
+  (let* ((directories (seq-count #'file-directory-p sources))
+         (files (- (length sources) directories)))
+    (string-join
+     (delq nil
+           (list (when (> files 0)
+                   (format "%d file%s" files (if (= files 1) "" "s")))
+                 (when (> directories 0)
+                   (format "%d director%s" directories
+                           (if (= directories 1) "y" "ies")))))
+     " and ")))
 
 (defun s3-manager--run-sequentially (items start finish)
   "Run START on each of ITEMS in turn, then call FINISH with the failures.
@@ -781,19 +810,17 @@ file is not."
            (s3-manager--prompt-later
             origin
             (lambda ()
-              (let ((question
-                     (s3-manager--batch-question
-                      (format "Upload %d file%s to %s"
-                              (length sources)
-                              (if (= (length sources) 1) "" "s")
-                              (s3-manager--s3-uri prefix))
-                      existing unchecked)))
-                ;; A directory makes the volume unbounded, as it does for `P'.
-                (unless (if recursive
-                            (yes-or-no-p question)
-                          (y-or-n-p question))
-                  (user-error "Upload aborted"))
-                (s3-manager--upload-batch sources prefix))))))))))
+              (unless (s3-manager--confirm-late
+                       (s3-manager--batch-question
+                        (format "Upload %s to %s"
+                                (s3-manager--upload-counts sources)
+                                (s3-manager--s3-uri prefix))
+                        existing unchecked
+                        ;; Nothing under a directory is probed.
+                        (when recursive
+                          ", replacing existing objects under directories unchecked")))
+                (user-error "Upload aborted"))
+              (s3-manager--upload-batch sources prefix)))))))))
 
 ;;;###autoload
 (defun s3-manager-dired-do-copy (&optional arg)
