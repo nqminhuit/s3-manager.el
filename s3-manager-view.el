@@ -66,23 +66,14 @@ suppresses the callbacks."
 
 (add-hook 'kill-emacs-hook #'s3-manager--view-discard-all)
 
-(defun s3-manager--view-file-name (entry)
-  "Return a safe leaf file name for viewing ENTRY.
-Building a path from a key directly would let one escape the temporary
-directory: keys may legally be or contain \"..\"."
-  (s3-manager--safe-leaf
-   (s3-manager--leaf-of (s3-manager-entry-display-name entry))))
-
 (defun s3-manager--view-destination (entry)
   "Return a fresh temporary path to download ENTRY to.
 A directory of its own per view, so objects of the same name in
 different prefixes cannot collide."
-  ;; `file-name-concat' rather than `expand-file-name': no tilde expansion, so
-  ;; the result cannot leave the directory even if the guard above weakens.
   (let ((directory (file-name-as-directory
                     (make-temp-file "s3-manager-view-" t))))
     (push directory s3-manager--view-pending)
-    (file-name-concat directory (s3-manager--view-file-name entry))))
+    (s3-manager--local-path (s3-manager-entry-display-name entry) directory)))
 
 (defun s3-manager--view-cleanup ()
   "Delete the local copy behind the current buffer."
@@ -121,8 +112,7 @@ different prefixes cannot collide."
 (defun s3-manager-view ()
   "Open the object at point in a read-only buffer."
   (interactive)
-  (unless s3-manager--bucket
-    (user-error "Not an object listing"))
+  (s3-manager--ensure-object-listing)
   (let ((entry (s3-manager--entry-at-point)))
     (unless (and (s3-manager-entry-p entry)
                  (eq (s3-manager-entry-type entry) 'object))

@@ -25,8 +25,9 @@
 (require 's3-manager-model)
 
 ;; The keymap binds commands from the files built on top of this one: they act
-;; on the buffer defined here, so the dependency cannot be reversed.  A keymap
-;; is the one place a lower layer must name its callers.
+;; on the buffer defined here, so the dependency cannot be reversed.
+;; `s3-manager-open' also calls `s3-manager-view'.  Those are the two places
+;; this layer names one built on it.
 (declare-function s3-manager-copy "s3-manager-copy" ())
 (declare-function s3-manager-copy-to "s3-manager-copy" ())
 (declare-function s3-manager-rename "s3-manager-copy" ())
@@ -85,15 +86,14 @@ off screen -- state nobody can see must not be state a command acts on."
            "   "
            (pcase s3-manager--status
              ('loading "loading…")
-             ('error "failed — see *S3 Manager Error*")
+             ('error (format "failed — see %s" s3-manager--error-buffer))
              (_ (let ((n (length tabulated-list-entries)))
                   (concat
                    (if (zerop n)
                        "empty"
-                     (format "%d %s" n
-                             (if s3-manager--bucket
-                                 (if (= n 1) "entry" "entries")
-                               (if (= n 1) "bucket" "buckets"))))
+                     (if s3-manager--bucket
+                         (s3-manager--count n "entry" "entries")
+                       (s3-manager--count n "bucket")))
                    ;; The listing was capped by `s3-manager-page-size'.
                    (when s3-manager--next-token
                      (substitute-command-keys
@@ -177,15 +177,30 @@ off screen -- state nobody can see must not be state a command acts on."
   (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t))
 
 
+;;;; Guards
+
+(defun s3-manager--ensure-s3-buffer ()
+  "Signal a `user-error' outside an S3 Manager buffer."
+  (unless (derived-mode-p 's3-manager-mode)
+    (user-error "Not an S3 Manager buffer")))
+
+(defun s3-manager--ensure-object-listing ()
+  "Signal a `user-error' unless this buffer is showing a bucket's objects."
+  (unless s3-manager--bucket
+    (user-error "%s" (substitute-command-keys
+                      "Not an object listing; \\[s3-manager-open] a bucket first"))))
+
+
 ;;;; Finding listing buffers
 
 (defun s3-manager--object-listing-p (buffer)
   "Return non-nil when BUFFER is showing the objects in a bucket."
   (buffer-local-value 's3-manager--bucket buffer))
 
-(defun s3-manager--do-listings (profile bucket prefix function)
+(defun s3-manager--do-listings (profile bucket prefix function &optional beneath)
   "Call FUNCTION with no arguments in each buffer showing PREFIX.
-PREFIX is the one in BUCKET under PROFILE.
+PREFIX is the one in BUCKET under PROFILE.  With BENEATH non-nil, also in
+each buffer showing something under PREFIX.
 
 Buffers are matched by what they are showing rather than looked up by
 `s3-manager--buffer-name': the name is derived from the profile and
@@ -197,8 +212,80 @@ this package did not create."
                                         's3-manager-mode)
                (equal (buffer-local-value 's3-manager--profile buffer) profile)
                (equal (buffer-local-value 's3-manager--bucket buffer) bucket)
-               (equal (buffer-local-value 's3-manager--prefix buffer) prefix))
+               (let ((shown (buffer-local-value 's3-manager--prefix buffer)))
+                 (if beneath
+                     (string-prefix-p prefix shown)
+                   (equal shown prefix))))
       (with-current-buffer buffer (funcall function)))))
+
+
+;;;; Refreshing after a write
+
+(defun s3-manager--ancestor-steps (key)
+  "Return (PREFIX . CHILD) from KEY's own parent up to the bucket root.
+CHILD is what appears in, or vanishes from, PREFIX at that level.
+
+Every level, not just the immediate parent: S3 has no directories, so
+writing a/b/c.txt brings `c.txt' into a/b/, `b/' into a/ and `a/' into
+the bucket root.  Caught live -- a copy into backup/src/ left the
+listing above backup/ showing no `backup/' at all."
+  (let ((child key) (steps nil) (done nil))
+    (while (not done)
+      (let ((prefix (s3-manager--parent-prefix child)))
+        (push (cons prefix child) steps)
+        (setq done (string-empty-p prefix)
+              child prefix)))
+    (nreverse steps)))
+
+(defun s3-manager--key-targets (bucket key)
+  "Return the (BUCKET PREFIX CHILD) triples for KEY's ancestors in BUCKET.
+The empty KEY, the bucket root, has none."
+  (unless (string-empty-p key)
+    (mapcar (lambda (step) (list bucket (car step) (cdr step)))
+            (s3-manager--ancestor-steps key))))
+
+(defun s3-manager--refresh-listing (profile bucket prefix key)
+  "Re-read any listing of PREFIX in BUCKET under PROFILE, point on KEY.
+Does nothing when none is on screen: the cache entry has already gone,
+so the next visit re-reads."
+  (s3-manager--do-listings profile bucket prefix
+                           (lambda () (s3-manager--reload nil key))))
+
+(defun s3-manager--forget-marks (profile bucket prefix keys)
+  "Drop the marks on KEYS in any listing of PREFIX in BUCKET under PROFILE.
+Either kind: the general mark as well as the deletion flag.
+
+A moved or deleted object is gone but its mark is keyed by name and
+outlives it, so something later created at the old key would inherit a
+mark the user never set -- one `x' would act on."
+  (s3-manager--do-listings
+   profile bucket prefix
+   (lambda ()
+     (when s3-manager--marks
+       (dolist (key keys)
+         (remhash key s3-manager--marks)))
+     ;; The count in the header names what a command would act on, so it has
+     ;; to follow a mark dropped on the object's behalf.
+     (s3-manager--update-header-line))))
+
+(defun s3-manager--refresh-targets (profile targets)
+  "Drop and re-read PROFILE's TARGETS, each listing at most once.
+Caches go first and reloads second, or a reload would re-cache a listing
+that is about to be dropped."
+  (let ((seen nil))
+    (dolist (target targets)
+      (let ((where (cons (nth 0 target) (nth 1 target))))
+        (unless (member where seen)
+          (push where seen)
+          (s3-manager--cache-invalidate
+           (s3-manager--cache-key-for profile (nth 0 target) (nth 1 target)))
+          (s3-manager--refresh-listing profile (nth 0 target) (nth 1 target)
+                                       (nth 2 target)))))))
+
+(defun s3-manager--refresh-subtree (profile bucket prefix)
+  "Drop and re-read PROFILE's listings at and beneath PREFIX in BUCKET."
+  (s3-manager--cache-purge profile bucket prefix)
+  (s3-manager--do-listings profile bucket prefix #'s3-manager--reload t))
 
 
 ;;;; Bucket listing
@@ -247,8 +334,7 @@ whole listing is replaced, so moving up supplies the row explicitly."
 TARGET, when given, is the entry to put point on once it arrives.  KEY
 is the same request for a row whose entry cannot be synthesized in
 advance; TARGET wins when both are given."
-  (unless (derived-mode-p 's3-manager-mode)
-    (user-error "Not an S3 Manager buffer"))
+  (s3-manager--ensure-s3-buffer)
   ;; Also advances the generation, so a response already on its way is dropped
   ;; rather than rendered over the newer one.
   (s3-manager--cancel)
@@ -309,22 +395,18 @@ Accepts and ignores the three arguments `revert-buffer' supplies."
 first.  With a prefix argument WHOLE-BUCKET, drop every cached prefix of
 the bucket."
   (interactive "P")
-  (unless (derived-mode-p 's3-manager-mode)
-    (user-error "Not an S3 Manager buffer"))
+  (s3-manager--ensure-s3-buffer)
   (if whole-bucket
-      (let ((n (s3-manager--cache-purge
-                s3-manager--profile
-                (s3-manager--endpoint-for s3-manager--profile)
-                s3-manager--bucket)))
-        (message "S3: dropped %d cached listing%s" n (if (= n 1) "" "s")))
+      (let ((n (s3-manager--cache-purge s3-manager--profile
+                                        s3-manager--bucket)))
+        (message "S3: dropped %s" (s3-manager--count n "cached listing")))
     (s3-manager--cache-invalidate (s3-manager--cache-key)))
   (s3-manager--reload))
 
 (defun s3-manager-load-more ()
   "Fetch the next page of the current listing and append it."
   (interactive)
-  (unless (derived-mode-p 's3-manager-mode)
-    (user-error "Not an S3 Manager buffer"))
+  (s3-manager--ensure-s3-buffer)
   (unless s3-manager--bucket
     (user-error "The bucket list is never paginated"))
   (when (eq s3-manager--status 'loading)
@@ -561,8 +643,7 @@ refuses such a row."
 (defun s3-manager-up ()
   "Move to the parent prefix, or back to the bucket list."
   (interactive)
-  (unless (derived-mode-p 's3-manager-mode)
-    (user-error "Not an S3 Manager buffer"))
+  (s3-manager--ensure-s3-buffer)
   (cond
    ((null s3-manager--bucket)
     (user-error "Already at the bucket list"))

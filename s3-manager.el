@@ -89,8 +89,9 @@ again first."
        (when (and previous (not (equal profile previous)))
          (let ((dropped (s3-manager--cache-purge-profile previous)))
            (unless (zerop dropped)
-             (message "S3: dropped %d cached listing%s for %s"
-                      dropped (if (= dropped 1) "" "s") previous))))
+             (message "S3: dropped %s for %s"
+                      (s3-manager--count dropped "cached listing")
+                      previous))))
        (pop-to-buffer-same-window (s3-manager--bucket-buffer profile))))))
 
 (provide 's3-manager)

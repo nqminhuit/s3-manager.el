@@ -1765,6 +1765,45 @@ every directory shows a phantom blank-named file inside itself."
     (should (null (alist-get 'CommonPrefixes response)))
     (should (null (s3-manager--entries-from-listing response "zzz/")))))
 
+(ert-deftest s3-manager-test-count-pluralises-by-number ()
+  (should (equal (s3-manager--count 1 "object") "1 object"))
+  (should (equal (s3-manager--count 0 "object") "0 objects"))
+  (should (equal (s3-manager--count 2 "object") "2 objects"))
+  (should (equal (s3-manager--count 1 "directory" "directories") "1 directory"))
+  (should (equal (s3-manager--count 2 "directory" "directories") "2 directories")))
+
+(ert-deftest s3-manager-test-key-targets-run-from-the-parent-to-the-root ()
+  "Each level above a key, nearest first, as (BUCKET PREFIX CHILD); CHILD is the full key."
+  (should (equal (s3-manager--key-targets "bk" "a/b/c.txt")
+                 '(("bk" "a/b/" "a/b/c.txt") ("bk" "a/" "a/b/") ("bk" "" "a/"))))
+  (should (null (s3-manager--key-targets "bk" ""))))
+
+(ert-deftest s3-manager-test-do-listings-beneath-reaches-the-subtree-only ()
+  "With BENEATH, listings under the prefix are visited; a sibling sharing
+its first characters, such as ab/ for a/, is not."
+  (let ((buffers
+         (mapcar (lambda (prefix)
+                   (let ((buffer (generate-new-buffer "*s3 dolist*")))
+                     (with-current-buffer buffer
+                       (s3-manager-mode)
+                       (setq s3-manager--profile "p"
+                             s3-manager--bucket "bk"
+                             s3-manager--prefix prefix))
+                     buffer))
+                 '("a/" "a/deep/" "ab/" "z/")))
+        (seen nil))
+    (unwind-protect
+        (progn
+          (s3-manager--do-listings "p" "bk" "a/"
+                                   (lambda () (push s3-manager--prefix seen))
+                                   t)
+          (should (equal (sort seen #'string<) '("a/" "a/deep/")))
+          (setq seen nil)
+          (s3-manager--do-listings "p" "bk" "a/"
+                                   (lambda () (push s3-manager--prefix seen)))
+          (should (equal seen '("a/"))))
+      (mapc #'kill-buffer buffers))))
+
 (ert-deftest s3-manager-test-format-size ()
   (should (equal (s3-manager--format-size 0) "0 B"))
   (should (equal (s3-manager--format-size 1234) "1.2 KiB"))
@@ -2206,7 +2245,7 @@ and no Emacs file browser behaves that way."
       (s3-manager--cache-put (list "p" nil "media" prefix) nil nil nil))
     (s3-manager--cache-put '("p" nil "other" "") nil nil nil)
     (s3-manager--cache-put '("q" nil "media" "") nil nil nil)
-    (should (= 4 (s3-manager--cache-purge "p" nil "media")))
+    (should (= 4 (s3-manager--cache-purge "p" "media")))
     ;; Other buckets and other profiles are untouched.
     (should (s3-manager--cache-get '("p" nil "other" "")))
     (should (s3-manager--cache-get '("q" nil "media" "")))))
@@ -2216,7 +2255,7 @@ and no Emacs file browser behaves that way."
   (s3-manager-test--with-clean-cache
     (dolist (prefix '("" "a/" "a/b/" "a/b/c/" "ab/" "z/"))
       (s3-manager--cache-put (list "p" nil "media" prefix) nil nil nil))
-    (should (= 3 (s3-manager--cache-purge "p" nil "media" "a/")))
+    (should (= 3 (s3-manager--cache-purge "p" "media" "a/")))
     (should (null (s3-manager--cache-get '("p" nil "media" "a/"))))
     (should (null (s3-manager--cache-get '("p" nil "media" "a/b/c/"))))
     ;; "ab/" merely starts with "a", it is not under "a/".
@@ -2647,6 +2686,49 @@ something other than what runs."
                                  "--recursive" "--progress-frequency" "1")))))
       (delete-file argv-file))))
 
+(ert-deftest s3-manager-test-get-recursive-default-stays-inside-the-download-directory ()
+  "Whatever a prefix is called, the default offered lands directly inside
+the download directory: a name such as ~root or .. must not reach past it."
+  (let ((directory (file-name-as-directory (make-temp-file "s3dl-hostile" t))))
+    (unwind-protect
+        (let ((s3-manager-download-directory directory))
+          (dolist (prefix '("~root/" "../" "/"))
+            (s3-manager-test--in-listing "list-objects-hostile-names.json"
+              (let ((offered nil))
+                (s3-manager-test--goto-key prefix)
+                (cl-letf (((symbol-function 'read-directory-name)
+                           (lambda (_prompt default &rest _)
+                             (setq offered default)
+                             directory))
+                          ((symbol-function 'message) #'ignore))
+                  (s3-manager-test--with-fake-aws (:stdout "")
+                    (s3-manager-get-recursive)
+                    (should (s3-manager-test--wait
+                             (lambda () (zerop s3-manager--transfers))))))
+                (should (equal (file-name-directory offered) directory))))))
+      (delete-directory directory t))))
+
+(ert-deftest s3-manager-test-download-of-a-tilde-object-stays-in-the-chosen-directory ()
+  "Answering a directory to a single download puts the object inside it, even
+when the object is named ~root."
+  (let ((directory (file-name-as-directory (make-temp-file "s3dl-tilde" t)))
+        (argv-file (make-temp-file "s3-tilde-argv")))
+    (unwind-protect
+        (s3-manager-test--in-listing "list-objects-hostile-names.json"
+          (s3-manager-test--goto-key "~root")
+          (cl-letf (((symbol-function 'read-file-name)
+                     (lambda (&rest _) directory)))
+            (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+              (s3-manager-get)
+              (should (s3-manager-test--wait
+                       (lambda () (zerop s3-manager--transfers))))))
+          (let ((argv (with-temp-buffer
+                        (insert-file-contents argv-file)
+                        (split-string (buffer-string) "\n" t))))
+            (should (member (file-name-concat directory "s3-object") argv))))
+      (delete-file argv-file)
+      (delete-directory directory t))))
+
 (ert-deftest s3-manager-test-get-refuses-a-prefix ()
   (s3-manager-test--in-object-buffer
     (s3-manager-test--goto-directory)
@@ -3047,8 +3129,10 @@ Execution must delete exactly the flagged key."
                  :argv-file argv-file)
               (s3-manager-execute)
               (should (s3-manager-test--wait
-                       (lambda ()
-                         (zerop (hash-table-count s3-manager--marks)))))
+                       (lambda () (not (gethash "a.txt" s3-manager--marks)))))
+              ;; `x' acts on the flag alone; the general mark on b.txt stays.
+              (should (eql (gethash "b.txt" s3-manager--marks)
+                           s3-manager--mark-char))
               (should (s3-manager-test--wait
                        (lambda ()
                          (seq-find (lambda (r) (member "delete-objects" r))
@@ -3315,10 +3399,9 @@ report a partial deletion as a complete one."
   (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
   (let ((messages nil))
     (s3-manager-test--in-many-buffer
-      (s3-manager--goto-entry
-       (car (seq-filter (lambda (e) (eq (s3-manager-entry-type e) 'object))
-                        s3-manager--entries)))
-      (s3-manager-mark-delete)
+      (dolist (key '("a.txt" "b.txt" "c.txt"))
+        (s3-manager-test--goto-key key)
+        (s3-manager-mark-delete))
       (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
                 ((symbol-function 'message)
                  (lambda (fmt &rest args)
@@ -3337,14 +3420,265 @@ report a partial deletion as a complete one."
       (should (string-match-p "c\\.txt" (buffer-string)))))
   (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))
 
-(ert-deftest s3-manager-test-execute-chunks-at-1000 ()
-  "delete-objects takes at most 1000 keys per call."
-  (let ((keys (mapcar (lambda (i) (format "k%d" i)) (number-sequence 1 2500))))
-    (let ((chunks (seq-partition keys 1000)))
-      (should (= 3 (length chunks)))
-      (should (= 1000 (length (nth 0 chunks))))
-      (should (= 1000 (length (nth 1 chunks))))
-      (should (= 500 (length (nth 2 chunks)))))))
+(defmacro s3-manager-test--in-flagged (keys &rest body)
+  "Run BODY in a root listing whose object KEYS are all flagged for deletion.
+Only the entries and the marks exist; no rows are printed."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (s3-manager-mode)
+     (setq s3-manager--profile "production"
+           s3-manager--bucket "media"
+           s3-manager--prefix "")
+     (setq tabulated-list-format s3-manager--object-list-format)
+     (tabulated-list-init-header)
+     (let ((keys ,keys))
+       (setq s3-manager--entries
+             (mapcar (lambda (key)
+                       (s3-manager-entry--create
+                        :type 'object :key key :display-name key))
+                     keys))
+       (dolist (key keys)
+         (puthash key s3-manager--delete-char s3-manager--marks)))
+     ,@body))
+
+(defun s3-manager-test--sent-keys (argv)
+  "Return the keys in the --delete payload of the delete-objects ARGV, in order."
+  (mapcar (lambda (object) (alist-get 'Key object))
+          (alist-get 'Objects
+                     (json-parse-string (cadr (member "--delete" argv))
+                                        :object-type 'alist
+                                        :array-type 'list))))
+
+(defun s3-manager-test--delete-stub (answer calls)
+  "Return a stand-in for `s3-manager--aws-async' that answers delete-objects.
+ANSWER is called with the call number and the chunk's keys, and returns
+\\=(:ok RESPONSE) or \\=(:error ERR).  Every command is pushed onto the
+list in the car of CALLS, answered or not."
+  (let ((number 0))
+    (lambda (args &rest props)
+      (push args (car calls))
+      (when (equal (nth 1 args) "delete-objects")
+        (setq number (1+ number))
+        (let ((outcome (funcall answer number
+                                (s3-manager-test--sent-keys args))))
+          (if (eq (car outcome) :ok)
+              (funcall (plist-get props :on-success) (cadr outcome))
+            (funcall (plist-get props :on-error) (cadr outcome))))))))
+
+(defun s3-manager-test--numbered-keys (count)
+  "Return COUNT keys, k1 to kCOUNT, in order."
+  (mapcar (lambda (i) (format "k%d" i)) (number-sequence 1 count)))
+
+(ert-deftest s3-manager-test-execute-sends-2500-keys-in-three-calls ()
+  "2500 flagged keys go out as 1000, 1000 and 500, in listing order."
+  (let ((keys (s3-manager-test--numbered-keys 2500))
+        (argv-file (make-temp-file "s3-batch-argv"))
+        (messages nil))
+    (unwind-protect
+        (s3-manager-test--in-flagged keys
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (s3-manager-test--with-fake-aws (:stdout "{}" :argv-file argv-file)
+              (s3-manager-execute)
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (seq-find (lambda (m) (string-match-p "deleted 2500 objects" m))
+                                   messages))))))
+          (let ((calls (seq-filter (lambda (argv) (member "delete-objects" argv))
+                                   (s3-manager-test--argv-records argv-file))))
+            (should (equal (mapcar (lambda (argv)
+                                     (length (s3-manager-test--sent-keys argv)))
+                                   calls)
+                           '(1000 1000 500)))
+            (should (equal (apply #'append
+                                  (mapcar #'s3-manager-test--sent-keys calls))
+                           keys)))
+          (should (zerop (hash-table-count s3-manager--marks)))
+          (should (string-match-p "deleted 2500 objects" (car messages))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-execute-counts-refusals-in-the-first-and-last-batch ()
+  "Keys refused in two of three batches are both counted and named, and stay flagged."
+  (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
+  (let ((keys (s3-manager-test--numbered-keys 2500))
+        (calls (list nil))
+        (messages nil))
+    (unwind-protect
+        (s3-manager-test--in-flagged keys
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages)))
+                    ((symbol-function 's3-manager--aws-async)
+                     (s3-manager-test--delete-stub
+                      (lambda (_number sent)
+                        (list :ok
+                              (list (cons 'Errors
+                                          (mapcar (lambda (key)
+                                                    (list (cons 'Key key)
+                                                          (cons 'Code "AccessDenied")
+                                                          (cons 'Message "Access Denied")))
+                                                  (seq-filter
+                                                   (lambda (key)
+                                                     (member key '("k5" "k2400")))
+                                                   sent))))))
+                      calls)))
+            (s3-manager-execute))
+          (should (seq-find (lambda (m)
+                              (equal m "S3: deleted 2498, 2 failed -- see *S3 Manager Error*"))
+                            messages))
+          (should (= 2 (hash-table-count s3-manager--marks)))
+          (should (gethash "k5" s3-manager--marks))
+          (should (gethash "k2400" s3-manager--marks))
+          (with-current-buffer "*S3 Manager Error*"
+            (should (string-match-p "\\_<k5\\_>" (buffer-string)))
+            (should (string-match-p "\\_<k2400\\_>" (buffer-string)))))
+      (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
+
+(ert-deftest s3-manager-test-execute-stops-at-a-failed-batch ()
+  "A failed request ends the run: no third call, and the rest stays flagged."
+  (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
+  (let ((keys (s3-manager-test--numbered-keys 2500))
+        (calls (list nil))
+        (messages nil))
+    (unwind-protect
+        (s3-manager-test--in-flagged keys
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages)))
+                    ((symbol-function 's3-manager--aws-async)
+                     (s3-manager-test--delete-stub
+                      (lambda (number _sent)
+                        (if (= number 2)
+                            (list :error
+                                  (list 's3-manager-cli-error "delete-objects" 255
+                                        "An error occurred (InternalError) when calling the DeleteObjects operation"))
+                          (list :ok nil)))
+                      calls)))
+            (s3-manager-execute))
+          (should (= 2 (seq-count (lambda (argv) (member "delete-objects" argv))
+                                  (car calls))))
+          (should (seq-find (lambda (argv) (member "list-objects-v2" argv))
+                            (car calls)))
+          (should (seq-find (lambda (m)
+                              (equal m "S3: deleted 1000, 1500 failed -- see *S3 Manager Error*"))
+                            messages))
+          (with-current-buffer "*S3 Manager Error*"
+            (should (string-match-p "^=== .*  delete-objects$" (buffer-string)))
+            (should (string-match-p "InternalError" (buffer-string))))
+          (should (= 1500 (hash-table-count s3-manager--marks)))
+          (should (gethash "k1001" s3-manager--marks))
+          (should-not (gethash "k1000" s3-manager--marks)))
+      (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
+
+(ert-deftest s3-manager-test-delete-batches-fit-the-argument-limit ()
+  "Every batch's payload fits the limit, and order and content survive the split."
+  (let* ((long (cl-loop for i below 1000
+                        collect (format "%s%04d" (make-string 196 ?x) i)))
+         (keys (append '("we\"ird\nkey" "café/ñ.txt" "日本語/キー") long))
+         (batches (s3-manager--delete-batches keys)))
+    (should (> (length batches) 1))
+    (should (equal (apply #'append batches) keys))
+    (dolist (batch batches)
+      (should (<= (length batch) s3-manager--delete-batch-size))
+      (should (<= (string-bytes (s3-manager--delete-payload batch))
+                  s3-manager--delete-payload-limit)))))
+
+(ert-deftest s3-manager-test-delete-batches-of-short-keys-cap-at-1000 ()
+  (let ((batches (s3-manager--delete-batches (s3-manager-test--numbered-keys 1001))))
+    (should (equal (mapcar #'length batches) '(1000 1)))))
+
+(ert-deftest s3-manager-test-delete-batches-give-an-oversize-key-its-own-batch ()
+  (let* ((big (make-string (+ s3-manager--delete-payload-limit 100) ?b))
+         (batches (s3-manager--delete-batches (list "a" big "c"))))
+    (should (equal batches (list (list "a") (list big) (list "c"))))
+    (should-not (s3-manager--delete-batches nil))))
+
+(ert-deftest s3-manager-test-execute-leaves-a-plain-mark-alone ()
+  "`x' acts on the flags only: a general mark on another row survives."
+  (let ((argv-file (make-temp-file "s3-star-argv")))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager-test--goto-key "a.txt")
+          (s3-manager-mark-delete)
+          (s3-manager-test--goto-key "b.txt")
+          (s3-manager-mark)
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message) #'ignore))
+            (s3-manager-test--with-fake-aws
+                (:stdout (s3-manager-test--fixture "delete-objects-ok.json")
+                 :argv-file argv-file)
+              (s3-manager-execute)
+              (should (s3-manager-test--wait
+                       (lambda () (not (gethash "a.txt" s3-manager--marks)))))))
+          (should (eql (gethash "b.txt" s3-manager--marks) s3-manager--mark-char)))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-execute-forgets-marks-only-where-it-ran ()
+  "A batch that lands after the user moved on drops its listings and flags
+only in the listing it ran from; marks in the prefix now shown survive."
+  (let ((messages nil)
+        (argv-file (make-temp-file "s3-move-argv")))
+    (unwind-protect
+        (s3-manager-test--in-flagged '("a/x.txt" "a/y.txt")
+          (setq s3-manager--prefix "a/")
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (s3-manager-test--with-fake-aws
+                (:stdout (s3-manager-test--fixture "delete-objects-ok.json")
+                 :delay "0.3" :argv-file argv-file)
+              (s3-manager--cache-put '("production" nil "media" "a/") nil nil nil)
+              (s3-manager--cache-put '("production" nil "media" "") nil nil nil)
+              (s3-manager-execute)
+              (s3-manager--set-prefix "b/")
+              (puthash "b/c.txt" s3-manager--mark-char s3-manager--marks)
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (seq-find (lambda (m) (string-match-p "deleted 2 objects" m))
+                                   messages))))
+              (should (null (s3-manager--cache-get '("production" nil "media" "a/"))))
+              (should (null (s3-manager--cache-get '("production" nil "media" ""))))
+              (should (eql (gethash "b/c.txt" s3-manager--marks)
+                           s3-manager--mark-char)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-delete-error-report-replays-only-the-refused-key ()
+  "The command in the error report names the profile and endpoint, and only the refused key."
+  (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
+  (let ((messages nil)
+        (s3-manager-endpoint-url "https://minio.example.com")
+        (s3-manager-endpoint-alist nil))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (dolist (key '("a.txt" "b.txt" "c.txt"))
+            (s3-manager-test--goto-key key)
+            (s3-manager-mark-delete))
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (s3-manager-test--with-fake-aws
+                (:stdout (s3-manager-test--fixture "delete-objects-partial.json"))
+              (s3-manager-execute)
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (seq-find (lambda (m) (string-match-p "failed" m))
+                                   messages))))))
+          (with-current-buffer "*S3 Manager Error*"
+            (let ((text (buffer-string)))
+              (should (string-match-p (regexp-quote "--profile production") text))
+              (should (string-match-p
+                       (regexp-quote "--endpoint-url https://minio.example.com")
+                       text))
+              (should (string-match-p "c\\.txt" text))
+              (should-not (string-match-p "a\\.txt" text))
+              (should-not (string-match-p "b\\.txt" text)))))
+      (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
 
 (ert-deftest s3-manager-test-delete-object-argv-and-confirmation ()
   (let ((argv-file (make-temp-file "s3-del1-argv"))
@@ -3414,35 +3748,173 @@ And so must the listing that was showing it.  The deleted prefix sits
 the parent cached -- and the refresh then redisplays a prefix that no
 longer exists.  Found by watching a real recursive delete: every object
 was gone from S3, yet the row was still on screen."
-  (let ((s3-manager--cache (make-hash-table :test #'equal)))
-    (with-temp-buffer
-      (s3-manager-mode)
-      (setq s3-manager--profile "p" s3-manager--bucket "media"
-            s3-manager--prefix "")
-      (dolist (prefix '("" "sub/" "sub/deep/" "other/"))
-        (s3-manager--cache-put (list "p" nil "media" prefix) nil nil nil))
-      (cl-letf (((symbol-function 's3-manager--reload) #'ignore))
-        (s3-manager--after-delete "sub/"))
-      (should (null (s3-manager--cache-get '("p" nil "media" "sub/"))))
-      (should (null (s3-manager--cache-get '("p" nil "media" "sub/deep/"))))
-      ;; The listing being shown, which contained the row.
-      (should (null (s3-manager--cache-get '("p" nil "media" ""))))
-      ;; Unrelated prefixes are untouched.
-      (should (s3-manager--cache-get '("p" nil "media" "other/"))))))
+  (let ((messages nil))
+    (s3-manager-test--in-many-buffer
+      (s3-manager--goto-entry (s3-manager--directory-entry "sub/" ""))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages)))
+                ((symbol-function 's3-manager--reload) #'ignore))
+        (s3-manager-test--with-fake-aws (:stdout "")
+          (dolist (prefix '("" "sub/" "sub/deep/" "other/"))
+            (s3-manager--cache-put (list "production" nil "media" prefix)
+                                   nil nil nil))
+          (s3-manager-delete)
+          (should (s3-manager-test--wait
+                   (lambda ()
+                     (seq-find (lambda (m) (string-match-p "deleted everything" m))
+                               messages))))
+          (should (null (s3-manager--cache-get '("production" nil "media" "sub/"))))
+          (should (null (s3-manager--cache-get '("production" nil "media" "sub/deep/"))))
+          ;; The listing being shown, which contained the row.
+          (should (null (s3-manager--cache-get '("production" nil "media" ""))))
+          ;; Unrelated prefixes are untouched.
+          (should (s3-manager--cache-get '("production" nil "media" "other/"))))))))
 
 (ert-deftest s3-manager-test-single-delete-invalidates-its-listing ()
-  (let ((s3-manager--cache (make-hash-table :test #'equal)))
-    (with-temp-buffer
-      (s3-manager-mode)
-      (setq s3-manager--profile "p" s3-manager--bucket "media"
-            s3-manager--prefix "a/")
-      (dolist (prefix '("" "a/" "b/"))
-        (s3-manager--cache-put (list "p" nil "media" prefix) nil nil nil))
-      (cl-letf (((symbol-function 's3-manager--reload) #'ignore))
-        (s3-manager--after-delete))
-      (should (null (s3-manager--cache-get '("p" nil "media" "a/"))))
-      (should (s3-manager--cache-get '("p" nil "media" "")))
-      (should (s3-manager--cache-get '("p" nil "media" "b/"))))))
+  "The listing the object was shown in goes, and so does its parent's.
+Unrelated prefixes stay cached."
+  (let ((messages nil))
+    (s3-manager-test--in-many-buffer
+      (s3-manager-test--goto-key "b.txt")
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages)))
+                ((symbol-function 's3-manager--reload) #'ignore))
+        (s3-manager-test--with-fake-aws (:stdout "{}")
+          (dolist (prefix '("" "a/" "b/"))
+            (s3-manager--cache-put (list "production" nil "media" prefix)
+                                   nil nil nil))
+          (s3-manager-delete)
+          (should (s3-manager-test--wait
+                   (lambda ()
+                     (seq-find (lambda (m) (equal m "S3: deleted s3://media/b.txt"))
+                               messages))))
+          (should (null (s3-manager--cache-get '("production" nil "media" ""))))
+          (should (s3-manager--cache-get '("production" nil "media" "a/")))
+          (should (s3-manager--cache-get '("production" nil "media" "b/"))))))))
+
+(ert-deftest s3-manager-test-single-delete-answered-no-calls-nothing ()
+  (let ((argv-file (make-temp-file "s3-del-no-argv")))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager-test--goto-key "b.txt")
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+            (s3-manager-test--with-fake-aws (:stdout "{}" :argv-file argv-file)
+              (should-error (s3-manager-delete) :type 'user-error)
+              (s3-manager-test--wait #'ignore 0.3)
+              (should-not (s3-manager-test--argv-records argv-file)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-single-delete-drops-the-flag-on-success ()
+  (let ((argv-file (make-temp-file "s3-del-ok-argv")) (messages nil))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager-test--goto-key "b.txt")
+          (s3-manager-mark-delete)
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (s3-manager-test--with-fake-aws (:stdout "{}" :argv-file argv-file)
+              (s3-manager-test--goto-key "b.txt")
+              (s3-manager-delete)
+              (should (= 2 (length (s3-manager-test--wait-for-argv argv-file 2))))))
+          (should-not (gethash "b.txt" s3-manager--marks))
+          (should (member "S3: deleted s3://media/b.txt" messages)))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-single-delete-keeps-the-flag-when-it-fails ()
+  "A refused delete is reported, its flag kept, and the listing re-read."
+  (let ((argv-file (make-temp-file "s3-del-fail-argv")) (messages nil))
+    (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager-test--goto-key "b.txt")
+          (s3-manager-mark-delete)
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (s3-manager-test--with-fake-aws
+                (:stdout "" :exit 1 :argv-file argv-file
+                 :stderr "An error occurred (AccessDenied) when calling the DeleteObject operation: denied")
+              (s3-manager-test--goto-key "b.txt")
+              (s3-manager-delete)
+              (should (= 2 (length (s3-manager-test--wait-for-argv argv-file 2))))))
+          (should (eql (gethash "b.txt" s3-manager--marks) s3-manager--delete-char))
+          (should (seq-find (lambda (m) (string-match-p "see \\*S3 Manager Error\\*" m))
+                            messages))
+          (with-current-buffer "*S3 Manager Error*"
+            (should (string-match-p "AccessDenied" (buffer-string)))
+            ;; The re-listing fails with the same stderr, so only the delete's
+            ;; own report names the operation that was refused.
+            (should (string-match-p "^=== .*  delete-object$" (buffer-string)))
+            (should (string-match-p "^command +: .*s3api delete-object"
+                                    (buffer-string)))))
+      (delete-file argv-file)
+      (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
+
+(ert-deftest s3-manager-test-deleting-the-last-object-drops-the-parent-listing ()
+  "Once `only/' is empty, the root listing that shows it must be re-read."
+  (let ((argv-file (make-temp-file "s3-del-last-argv")))
+    (unwind-protect
+        (with-temp-buffer
+          (s3-manager-mode)
+          (setq s3-manager--profile "production" s3-manager--bucket "media"
+                s3-manager--prefix "only/")
+          (setq tabulated-list-format s3-manager--object-list-format)
+          (tabulated-list-init-header)
+          (s3-manager--render-objects (s3-manager-test--json "list-objects-only.json"))
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                    ((symbol-function 'message) #'ignore))
+            (s3-manager-test--with-fake-aws (:stdout "{}" :argv-file argv-file)
+              (dolist (prefix '("" "only/"))
+                (s3-manager--cache-put (list "production" nil "media" prefix)
+                                       nil nil nil))
+              (s3-manager-test--goto-key "only/x.txt")
+              (s3-manager-delete)
+              (should (= 2 (length (s3-manager-test--wait-for-argv argv-file 2))))
+              (should (null (s3-manager--cache-get
+                             '("production" nil "media" "")))))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-failed-recursive-delete-rereads-what-it-touched ()
+  "Exit 1 means some objects were removed, so the listing and the cached
+listings under the prefix are dropped and re-read, not kept."
+  (let ((argv-file (make-temp-file "s3-rmfail-argv")) (messages nil))
+    (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
+    (unwind-protect
+        (s3-manager-test--in-many-buffer
+          (s3-manager--goto-entry (s3-manager--directory-entry "sub/" ""))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (s3-manager-test--with-fake-aws
+                (:exit 1 :stderr "boom: partial failure" :argv-file argv-file)
+              (dolist (prefix '("sub/" "sub/deep/" "other/"))
+                (s3-manager--cache-put (list "production" nil "media" prefix)
+                                       nil nil nil))
+              (s3-manager-delete)
+              (should (s3-manager-test--wait
+                       (lambda ()
+                         (seq-find (lambda (m) (string-match-p "see \\*S3" m))
+                                   messages))))
+              (should (s3-manager-test--wait-for-argv argv-file 2))
+              (should (null (s3-manager--cache-get '("production" nil "media" "sub/"))))
+              (should (null (s3-manager--cache-get
+                             '("production" nil "media" "sub/deep/"))))
+              (should (s3-manager--cache-get '("production" nil "media" "other/")))))
+          (with-current-buffer "*S3 Manager Error*"
+            (should (string-match-p "boom: partial failure" (buffer-string)))
+            (should (string-match-p "^=== .*  s3 rm --recursive$" (buffer-string)))
+            (should (string-match-p "^command +: .*s3 rm s3://media/sub/"
+                                    (buffer-string)))))
+      (delete-file argv-file)
+      (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))))
 
 (ert-deftest s3-manager-test-delete-refuses-in-the-bucket-list ()
   (with-temp-buffer
@@ -4303,7 +4775,7 @@ trip and an unbounded confirmation sit inside it."
     (delete-file source)
     (s3-manager-test--in-object-buffer
       (should-error
-       (s3-manager--upload-start source "s3://media/x.txt" "x.txt" "")
+       (s3-manager--upload-start source "s3://media/x.txt" "x.txt")
        :type 'user-error)
       (should (zerop s3-manager--transfers)))))
 
@@ -4314,7 +4786,7 @@ trip and an unbounded confirmation sit inside it."
       (s3-manager--cache-put (s3-manager--cache-key)
                              tabulated-list-entries s3-manager--entries nil)
       (s3-manager--cache-put (s3-manager--cache-key "other/") nil nil nil)
-      (s3-manager--after-upload "" "README.md")
+      (s3-manager--after-upload "media" '("README.md"))
       ;; This prefix was dropped; an unrelated one was not.
       (should (null (s3-manager--cache-get (s3-manager--cache-key))))
       (should (s3-manager--cache-get (s3-manager--cache-key "other/"))))))
@@ -4329,7 +4801,7 @@ destination rather than whatever is on screen when it lands."
       (setq s3-manager--prefix "elsewhere/")
       (cl-letf (((symbol-function 's3-manager--reload)
                  (lambda (&rest _) (setq reloaded t))))
-        (s3-manager--after-upload "docs/" "docs/a.txt"))
+        (s3-manager--after-upload "media" '("docs/a.txt")))
       ;; Cache entry for the destination is gone, but the buffer showing
       ;; something else was left alone.
       (should (null (s3-manager--cache-get (s3-manager--cache-key "docs/"))))
@@ -4440,7 +4912,7 @@ cached from before describes a tree that no longer exists."
       (s3-manager--cache-put (s3-manager--cache-key "site/img/") nil nil nil)
       (s3-manager--cache-put (s3-manager--cache-key "other/") nil nil nil)
       (cl-letf (((symbol-function 's3-manager--reload) #'ignore))
-        (s3-manager--after-upload "" "site/" t))
+        (s3-manager--after-upload "media" '("site/")))
       (should (null (s3-manager--cache-get (s3-manager--cache-key ""))))
       (should (null (s3-manager--cache-get (s3-manager--cache-key "site/"))))
       (should (null (s3-manager--cache-get (s3-manager--cache-key "site/img/"))))
@@ -4842,16 +5314,13 @@ directory it is meant to live in: `(expand-file-name \"../../etc/passwd\"
                   ;; Only the leaf is taken, so this reduces to "x", which
                   ;; is a plain name inside the view directory.
                   ("~/x" . "x")))
-    (let ((entry (s3-manager-entry--create
-                  :type 'object :key "k" :display-name (car case))))
-      (should (equal (s3-manager--view-file-name entry) (cdr case)))))
+    (let ((path (s3-manager--local-path (car case) "/tmp/root/")))
+      (should (equal path (file-name-concat "/tmp/root/" (cdr case))))
+      (should (equal (file-name-directory path) "/tmp/root/"))))
   ;; Only the leaf is taken, so a separator in the name cannot reach past
-  ;; the view directory: "a/../b" becomes the plain name "b".
-  (let* ((entry (s3-manager-entry--create
-                 :type 'object :key "k" :display-name "a/../b"))
-         (name (s3-manager--view-file-name entry)))
-    (should (equal name "b"))
-    (should (equal (expand-file-name name "/tmp/root/") "/tmp/root/b"))))
+  ;; the directory: "a/../b" becomes the plain name "b".
+  (should (equal (s3-manager--local-path "a/../b" "/tmp/root/")
+                 "/tmp/root/b")))
 
 (ert-deftest s3-manager-test-view-destination-is-inside-its-own-directory ()
   (let* ((s3-manager--view-pending nil)
@@ -6635,8 +7104,8 @@ Asserted on the calls rather than on the cache: a non-recursive purge
 would be handed an object key, which happens to match no cached prefix
 in most listings, so a cache check cannot tell the two apart."
   (let (purged)
-    (cl-letf (((symbol-function 's3-manager--cache-purge)
-               (lambda (_profile _endpoint bucket prefix)
+    (cl-letf (((symbol-function 's3-manager--refresh-subtree)
+               (lambda (_profile bucket prefix)
                  (push (cons bucket prefix) purged))))
       (s3-manager--purge-subtrees
        (s3-manager-copy-job--create
@@ -7733,7 +8202,7 @@ listing, so the count in that buffer has to follow."
     (s3-manager-mark)
     (s3-manager-mark)
     (should (string-match-p "2 marked" (s3-manager-test--header)))
-    (s3-manager--forget-mark "production" "media" "" "a.txt")
+    (s3-manager--forget-marks "production" "media" "" '("a.txt"))
     (should (string-match-p "1 marked" (s3-manager-test--header)))))
 
 (ert-deftest s3-manager-test-header-hides-the-count-while-loading ()

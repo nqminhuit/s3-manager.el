@@ -158,16 +158,17 @@ documented as safe."
   "Forget every cached listing belonging to PROFILE.  Return the count."
   (s3-manager--cache-drop (lambda (key) (equal (nth 0 key) profile))))
 
-(defun s3-manager--cache-purge (profile endpoint bucket &optional prefix)
-  "Forget cached listings for BUCKET under PROFILE and ENDPOINT.
+(defun s3-manager--cache-purge (profile bucket &optional prefix)
+  "Forget cached listings for BUCKET under PROFILE.
 With PREFIX, forget only that prefix and everything beneath it.  Return
 the number of entries dropped."
-  (s3-manager--cache-drop
-   (lambda (key)
-     (and (equal (nth 0 key) profile)
-          (equal (nth 1 key) endpoint)
-          (equal (nth 2 key) bucket)
-          (or (null prefix) (string-prefix-p prefix (nth 3 key)))))))
+  (let ((endpoint (s3-manager--endpoint-for profile)))
+    (s3-manager--cache-drop
+     (lambda (key)
+       (and (equal (nth 0 key) profile)
+            (equal (nth 1 key) endpoint)
+            (equal (nth 2 key) bucket)
+            (or (null prefix) (string-prefix-p prefix (nth 3 key))))))))
 
 ;;;###autoload
 (defun s3-manager-clear-cache ()
@@ -175,7 +176,7 @@ the number of entries dropped."
   (interactive)
   (let ((n (hash-table-count s3-manager--cache)))
     (clrhash s3-manager--cache)
-    (message "S3: cleared %d cached listing%s" n (if (= n 1) "" "s"))))
+    (message "S3: cleared %s" (s3-manager--count n "cached listing"))))
 
 (provide 's3-manager-model)
 

@@ -1,0 +1,12 @@
+{
+    "Contents": [
+        {"Key": "~root", "LastModified": "2026-09-01T00:00:00+00:00", "Size": 10, "StorageClass": "STANDARD"}
+    ],
+    "CommonPrefixes": [
+        {"Prefix": "~root/"},
+        {"Prefix": "../"},
+        {"Prefix": "/"}
+    ],
+    "Prefix": "",
+    "RequestCharged": null
+}

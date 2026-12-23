@@ -582,13 +582,15 @@ Invalidation is **explicit only — no TTL**:
 | Event | Invalidates |
 |---|---|
 | `g` (`s3-manager-refresh`) | the current `(profile bucket prefix)` key |
-| single or batch delete | the prefix the deleted keys lived in |
-| recursive delete of `P` | every key whose prefix is `P` or starts with `P` |
+| single or batch delete | the prefix the deleted keys lived in, and every parent of it |
+| recursive delete of `P` | every key whose prefix is `P` or starts with `P`, and every parent of `P` |
 | `s3-manager-switch-profile` | every key for the old profile |
 
 A TTL would mean the UI silently disagrees with itself depending on wall-clock
 time. Explicit `g` is the Emacs convention (`dired`, `magit`, `package-menu`)
 and is what users expect.
+
+A write re-reads whatever it invalidates and is on screen. Profile, bucket and keys are recorded when the write is confirmed, never read from the buffer when the call lands. `s3-manager--cache-purge` takes `(PROFILE BUCKET &optional PREFIX)` and derives the endpoint itself.
 
 Cached pages store the accumulated entries *and* the `NextToken`, so returning
 to a partially-loaded prefix resumes rather than restarts.
@@ -1045,7 +1047,8 @@ work.
 paths, or the batch stops there with the rest unattempted and no summary.
 
 `s3-manager--delete-chunks` is deliberately *not* folded into this: it counts
-per-key errors out of one response rather than per-job failures.
+per-key errors out of one response rather than per-job failures, and stops at
+the first request that fails.
 
 **One refresh at the end, not one per job.** `s3-manager--after-copy`
 invalidates a listing before reloading it, so N objects into one prefix would
@@ -1378,7 +1381,7 @@ download has no `s3api` equivalent worth writing, so `s3` is already in use.
 **Rule: `s3api` for metadata, `s3` for bytes.**
 
 Destination is prompted with `read-file-name`, defaulting to
-`(expand-file-name display-name s3-manager-download-directory)`. Existing files
+the display name's safe leaf inside `s3-manager-download-directory`. Existing files
 prompt for confirmation before being overwritten — `s3 cp` will not ask.
 Recursive download asks too (§11.5).
 
@@ -1397,10 +1400,12 @@ directory it was handed — measured:
 (expand-file-name "~root" "/tmp/dl") => "/root"
 ```
 
-`s3-manager--safe-leaf-p` is the one answer, shared by `s3-manager-view`
-(§11.7), the single download's editable default, and the batch. The batch
-**refuses outright** rather than substituting a stand-in the way the other two
-do: several unsafe names cannot share one stand-in, and it is the only path
+`s3-manager--safe-leaf-p` is the one answer, and `s3-manager--local-path`
+(DISPLAY-NAME, DIRECTORY) is the one way to join an S3 name to a local
+directory: `file-name-concat` of the directory and the name's safe leaf. It
+serves `s3-manager-view` (§11.7), a single download answered with a directory,
+the batch and the recursive download's default. The batch **refuses outright**
+rather than accepting the stand-in the way the others do: several unsafe names cannot share one stand-in, and it is the only path
 that writes a file whose location it never showed anyone.
 
 This regressed in 0.5.0 and was caught by review rather than by a test. The
@@ -1485,15 +1490,18 @@ aws --profile P [--endpoint-url U] --no-cli-pager \
     --output json
 ```
 
-`delete-objects` removes up to **1000 keys per call**; marks are chunked
-accordingly. The JSON argument is built with `json-serialize` and passed as a
+`delete-objects` removes up to **1000 keys per call**, and Linux refuses a single argument over 131072 bytes, so `s3-manager--delete-batches` chunks the keys by both: at most 1000 keys and at most `s3-manager--delete-payload-limit` (100000) bytes of `--delete` payload, in order, never an empty chunk. The JSON argument is built with `json-serialize` and passed as a
 single argv element — no shell, so no quoting concerns even for keys containing
 quotes, spaces, or newlines.
 
 **Critical:** `delete-objects` **exits 0 even when individual deletions fail.**
 The response contains both a `Deleted` array and an `Errors` array. The `Errors`
 array must be checked on success and reported; ignoring it is a silent
-data-integrity bug.
+data-integrity bug. The command in that report carries the profile and endpoint and names only the refused keys, so pasting it retries exactly those.
+
+A key counts as deleted when its chunk's request succeeded and it is not in `Errors`. A failed request stops the run, and its chunk and every unattempted one count as failed. At the end the marks of exactly the deleted keys are dropped (other flags, `*` marks and other listings are untouched), the listings are refreshed, per-key errors are reported, and the batch summary is the last message.
+
+A single `D` drops the key's mark on success only; it refreshes either way. A recursive `D` re-reads the whole subtree and every parent, on success and failure.
 
 Confirmation prompt: `Delete 4 objects from s3://media/videos/ (a.mp4, b.mp4, c.mp4, …)? (y or n)`, naming at most three display names. With nothing flagged, `x` refuses with `Nothing flagged for deletion; d flags`.
 
@@ -1596,10 +1604,7 @@ would report success having done nothing), anything not a regular file (a fifo
 would be read forever, and transfers have no timeout), and a source that has
 become unreadable between the prompt and the transfer.
 
-**After an upload** the destination's cache entry is invalidated and, for a
-recursive one, everything at and beneath the new prefix. The refresh names the
-prefix recorded when the upload *started*: a transfer is outside the generation
-guard, so the user may have navigated since. Point is restored by key, not by
+**After an upload** every parent level of each uploaded key is invalidated and re-read, each listing at most once and, for a batch, once at the end. A directory also takes everything at and beneath its new prefix. The refresh names the keys recorded when the upload *started*: a transfer is outside the generation guard, so the user may have navigated since. Point is restored by key, not by
 entry — an uploaded object's `Size` and `LastModified` are the server's, so no
 entry for it can be synthesized in advance.
 
@@ -1689,7 +1694,7 @@ slash the answer may not carry and each object keeps its own last segment. That
 also means **`r` over a batch can only move, never rename**: renaming is one key
 becoming another, and there is no such thing for several.
 
-That coercion is not cosmetic. It is the same one `s3-manager--copy-key` makes
+That coercion is not cosmetic. `s3-manager--copy-key` calls the same function
 for a prefix source, and load-bearing for the same measured reason (§18.1.2):
 `s3 mv` compares the two URIs as typed, so one dropped slash walks straight past
 its own guard.
@@ -1701,7 +1706,8 @@ itself. `C`, `c` and `r` then share one `s3-manager--copy-batch`: offer, probe,
 confirm, run, so the three cannot drift apart.
 
 Marks survive a copy, as they do after `dired-do-copy` — the sources are still
-there — and are dropped per job by a move, since the source is gone and a mark
+there — and are dropped by a move, all at once since a batch shares one source
+listing, because the source is gone and a mark
 keyed by a name that later belongs to something else would quietly enlarge the
 next batch. That includes a move that failed part-way, matching the single-job
 behaviour; the refresh that follows shows what is really still there.
@@ -1754,7 +1760,7 @@ unbounded, which §11.8 already rejected for the recursive upload, and
 `s3-manager-copy-dry-run` is the answer instead.
 
 **Both ends are refreshed, on failure too**, since `aws s3` exits 1 or 2 having
-done part of the work. Not merely the destination's immediate parent: S3 has no
+done part of the work. The refresh (`s3-manager--key-targets`, `--refresh-targets`, `--refresh-subtree`, in `s3-manager-ui.el`) is shared with upload, delete and folder creation. Not merely the destination's immediate parent: S3 has no
 directories, so one new key can bring a row into existence at several levels at
 once, and a listing showing any of them is stale. A rename in place — where the
 two ends are one listing — is deduplicated to a single reload, with point on
@@ -1979,9 +1985,9 @@ sensitive, so the buffer is ordinary and killable and is never written to disk.
 
 **[CORRECTED] The package is no longer a single file.** v0.1.0 shipped one
 2100-line file and v0.2.0 grew it to 2532, at which point it was reported
-unnavigable. Each file now requires only the ones below it. The one place the
-layering runs backwards is the keymap, which binds commands defined above it;
-those are `declare-function`ed, since a `#'` reference to an undefined function
+unnavigable. Each file now requires only the ones below it. The layering
+runs backwards in two places: the keymap binds commands defined above it, and
+`s3-manager-open` calls `s3-manager-view`. Those are `declare-function`ed, since a `#'` reference to an undefined function
 is a warning and warnings are fatal here.
 
 ```
@@ -1994,6 +2000,7 @@ s3-manager-transfer.el download and upload
 s3-manager-view.el     reading a small object
 s3-manager-delete.el   removing objects and prefixes
 s3-manager-copy.el     copy and move between S3 locations
+s3-manager-folder.el   creating folders
 Eask                   build / lint / test manifest
 README.md              user-facing documentation
 LICENSE                GPL-3.0
