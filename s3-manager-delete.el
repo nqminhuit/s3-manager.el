@@ -10,7 +10,7 @@
 
 ;;; Commentary:
 
-;; Marked batches, one object, or a whole prefix.  The recursive form can
+;; Flagged batches, one object, or a whole prefix.  The recursive form can
 ;; destroy an unbounded amount of data, so it demands a typed `yes'.
 
 ;;; Code:

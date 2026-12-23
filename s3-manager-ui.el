@@ -695,7 +695,7 @@ Accepts and ignores the three arguments `revert-buffer' supplies."
 
 (defun s3-manager-refresh (&optional whole-bucket)
   "Re-read the current listing from S3, bypassing the cache.
-`g' means \"I do not trust what I see\", so this prefix's cached copy goes
+`g r' means \"I do not trust what I see\", so this prefix's cached copy goes
 first.  With a prefix argument WHOLE-BUCKET, drop every cached prefix of
 the bucket."
   (interactive "P")
@@ -841,15 +841,6 @@ from a truncated listing is ordinary, and jumping to the top is worse."
               (setq found (point))
             (forward-line 1)))))
     (when found (goto-char found))))
-
-(defun s3-manager--render-objects (response &optional append)
-  "Render a `list-objects-v2' RESPONSE into the current buffer.
-With APPEND, add to what is already shown instead of replacing it."
-  (s3-manager--render-pages
-   (list (s3-manager--entries-from-listing response s3-manager--prefix))
-   ;; S3's own cursor, present exactly when IsTruncated is true.
-   (alist-get 'NextContinuationToken response)
-   append))
 
 (defun s3-manager--render-pages (pages token append)
   "Show PAGES, lists of entries newest first, with TOKEN to resume from.
@@ -1002,14 +993,6 @@ as `CommonPrefixes', so the table can hold one."
                      (eql mark (gethash (s3-manager-entry-key entry)
                                         s3-manager--marks))))
               s3-manager--entries))
-
-(defun s3-manager--marked-keys ()
-  "Return the S3 keys flagged for deletion, in listing order.
-No fallback to point, unlike `s3-manager--marked-entries': `x' commits
-to what was flagged, so an unflagged listing must refuse rather than
-delete the row the cursor happens to be on."
-  (mapcar #'s3-manager-entry-key
-          (s3-manager--entries-marked s3-manager--delete-char)))
 
 (defun s3-manager--marked-entries ()
   "Return the marked objects, or the entry at point when none are marked.
