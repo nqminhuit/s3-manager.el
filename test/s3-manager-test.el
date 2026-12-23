@@ -66,6 +66,15 @@ With APPEND, add to what is already shown instead of replacing it."
      (unwind-protect (progn ,@body)
        (delete-directory ,var t))))
 
+(defmacro s3-manager-test--with-view-root (var &rest body)
+  "Run BODY with view directories created below VAR, a scratch directory.
+Clean up VAR, never the parent of a path under test: that may be $HOME."
+  (declare (indent 1))
+  `(s3-manager-test--with-scratch-directory (,var "s3-view-root-")
+     (let ((temporary-file-directory ,var)
+           (s3-manager--view-pending nil))
+       ,@body)))
+
 (defun s3-manager-test--refuse-prompt (orig &rest args)
   "Signal instead of waiting for input, which batch Emacs would block on."
   (if noninteractive
@@ -6855,32 +6864,26 @@ directory it is meant to live in: `(expand-file-name \"../../etc/passwd\"
                  "/tmp/root/b")))
 
 (ert-deftest s3-manager-test-view-destination-is-inside-its-own-directory ()
-  (let* ((s3-manager--view-pending nil)
-         (entry (s3-manager-entry--create
-                 :type 'object :key "x/README.md" :display-name "README.md"))
-         (path (s3-manager--view-destination entry))
-         (directory (file-name-directory path)))
-    (unwind-protect
-        (progn
-          (should (equal (file-name-nondirectory path) "README.md"))
-          (should (file-directory-p directory))
-          (should (equal path (expand-file-name "README.md" directory)))
-          ;; Registered for cleanup until a buffer takes it over.
-          (should (member directory s3-manager--view-pending)))
-      (ignore-errors (delete-directory directory t)))))
+  (s3-manager-test--with-view-root root
+    (let* ((entry (s3-manager-entry--create
+                   :type 'object :key "x/README.md" :display-name "README.md"))
+           (path (s3-manager--view-destination entry))
+           (directory (file-name-directory path)))
+      (should (equal (file-name-nondirectory path) "README.md"))
+      (should (file-directory-p directory))
+      (should (string-prefix-p root directory))
+      (should-not (equal root directory))
+      ;; Registered for cleanup until a buffer takes it over.
+      (should (member directory s3-manager--view-pending)))))
 
 (ert-deftest s3-manager-test-view-destination-stays-inside-for-tilde-names ()
   "Even if the name guard were weakened, the path must not escape."
-  (let* ((s3-manager--view-pending nil)
-         (entry (s3-manager-entry--create
-                 :type 'object :key "backups/~" :display-name "~"))
-         (path (s3-manager--view-destination entry))
-         (directory (file-name-directory path)))
-    (unwind-protect
-        (progn
-          (should (string-prefix-p directory path))
-          (should-not (equal path (expand-file-name "~"))))
-      (ignore-errors (delete-directory directory t)))))
+  (s3-manager-test--with-view-root root
+    (let ((path (s3-manager--view-destination
+                 (s3-manager-entry--create
+                  :type 'object :key "backups/~" :display-name "~"))))
+      (should (string-prefix-p root path))
+      (should (member (file-name-directory path) s3-manager--view-pending)))))
 
 (ert-deftest s3-manager-test-percent-in-a-key-is-not-a-mode-line-spec ()
   "Header lines are format constructs, so a `%' in a key is interpreted."
@@ -7025,23 +7028,23 @@ The sweep on `kill-emacs-hook' is the only thing left to recover it."
 (ert-deftest s3-manager-test-view-picks-a-major-mode-from-the-name ()
   "Visiting a real file is what buys normal mode detection.
 The object keeps its own name, so `auto-mode-alist' applies as usual."
-  (let* ((entry (s3-manager-entry--create
-                 :type 'object :key "lib/thing.el" :display-name "thing.el"))
-         (path (s3-manager--view-destination entry))
-         (directory (file-name-directory path))
-         (buffer nil))
-    (unwind-protect
-        (progn
-          (write-region ";;; thing.el --- x\n(defun thing () nil)\n"
-                        nil path nil 'silent)
-          (cl-letf (((symbol-function 'pop-to-buffer-same-window)
-                     (lambda (b &rest _) (setq buffer b))))
-            (s3-manager--display-view path "s3://media/lib/thing.el"))
-          (with-current-buffer buffer
-            (should (eq major-mode 'emacs-lisp-mode))
-            (should buffer-read-only)))
-      (when (buffer-live-p buffer) (kill-buffer buffer))
-      (ignore-errors (delete-directory directory t)))))
+  (s3-manager-test--with-view-root root
+    (let* ((entry (s3-manager-entry--create
+                   :type 'object :key "lib/thing.el" :display-name "thing.el"))
+           (path (s3-manager--view-destination entry))
+           (buffer nil))
+      (should (string-prefix-p root path))
+      (unwind-protect
+          (progn
+            (write-region ";;; thing.el --- x\n(defun thing () nil)\n"
+                          nil path nil 'silent)
+            (cl-letf (((symbol-function 'pop-to-buffer-same-window)
+                       (lambda (b &rest _) (setq buffer b))))
+              (s3-manager--display-view path "s3://media/lib/thing.el"))
+            (with-current-buffer buffer
+              (should (eq major-mode 'emacs-lisp-mode))
+              (should buffer-read-only)))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
 (ert-deftest s3-manager-test-view-copy-is-removed-with-the-buffer ()
   "Downloaded object data must not be left lying in the temp directory.
