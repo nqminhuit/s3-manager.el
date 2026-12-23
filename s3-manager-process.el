@@ -213,6 +213,48 @@ started."
     (process-put proc 's3-stdout-buffer nil)
     (process-put proc 's3-stderr-buffer nil)))
 
+(defconst s3-manager--interrupt-grace 5
+  "Seconds an interrupted CLI gets to clean up before it is killed.")
+
+(defun s3-manager--interrupt (proc after)
+  "Ask the operation PROC to stop, and call AFTER once it has.
+Neither of its success or failure callbacks runs."
+  (let ((already (process-get proc 's3-cancelled)))
+    (process-put proc 's3-cancelled
+                 (append already (list (or after #'ignore))))
+    ;; A second SIGINT would cut short the cleanup the first one started.
+    (unless already
+      (when-let* ((timer (process-get proc 's3-timer)))
+        (cancel-timer timer))
+      ;; SIGINT, not SIGKILL: the CLI aborts multipart uploads and removes partial files.
+      (when (process-live-p proc)
+        (interrupt-process proc))
+      (process-put
+       proc 's3-timer
+       (run-at-time
+        s3-manager--interrupt-grace nil
+        (lambda ()
+          ;; The pipe too: a grandchild can hold it open after the CLI has gone.
+          (dolist (p (list proc (process-get proc 's3-stderr-process)))
+            (when (process-live-p p) (delete-process p)))))))))
+
+(defun s3-manager--operation-labels ()
+  "Return the labels of this buffer's running operations, each named once."
+  (string-join (delete-dups
+                (mapcar (lambda (proc) (process-get proc 's3-operation))
+                        s3-manager--operations))
+               ", "))
+
+(defun s3-manager--forget-operation (proc buffer)
+  "Drop the ended operation PROC from BUFFER's list."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (memq proc s3-manager--operations)
+        (setq s3-manager--operations (delq proc s3-manager--operations))
+        (unless s3-manager--operations
+          (setq s3-manager--transfer-status nil))
+        (force-mode-line-update)))))
+
 (defun s3-manager--cancel ()
   "Abandon this buffer's in-flight request without running its callbacks."
   (let ((proc s3-manager--process))
@@ -251,12 +293,8 @@ split on both delimiters and only the last segment reported.  Chunk
 boundaries do not align with segment boundaries, so an unterminated tail
 carries into the next call."
   (let ((carry ""))
-    (lambda (proc chunk)
-      ;; Keep the buffer contents intact for error reporting.
-      (when (buffer-live-p (process-buffer proc))
-        (with-current-buffer (process-buffer proc)
-          (goto-char (point-max))
-          (insert chunk)))
+    ;; Nothing is stored: a recursive transfer prints a line per object.
+    (lambda (_proc chunk)
       (let* ((segments (split-string (concat carry chunk) "[\r\n]"))
              (complete (butlast segments)))
         (setq carry (car (last segments)))
@@ -273,8 +311,8 @@ carries into the next call."
 
 (cl-defun s3-manager--aws-async (args
                                  &key profile register
-                                 on-success on-error on-progress
-                                 (parse t) (progress-stream 'stdout)
+                                 on-success on-error on-progress on-cancel
+                                 operation (parse t)
                                  name buffer generation
                                  (timeout s3-manager-timeout))
   "Run the AWS CLI with ARGS asynchronously.  Return the process.
@@ -291,10 +329,16 @@ ON-SUCCESS gets the stdout on exit 0: an alist when PARSE, else a string.
 ON-ERROR gets (CONDITION COMMAND EXIT-CODE DETAIL) otherwise, where
 EXIT-CODE is an integer, nil for a timeout, or \"signal 9\".  Failures are
 delivered rather than signalled: a signal in a sentinel is swallowed.
-ON-PROGRESS gets the latest segment of PROGRESS-STREAM, `stdout' or
-`stderr'; only `aws s3' transfers emit any.
+ON-PROGRESS gets the latest segment of stdout, which is then not kept;
+only `aws s3' transfers emit any.
 
-BUFFER and GENERATION gate every callback.  NAME labels the process.
+OPERATION is a short label such as \"copying\".  It lists the process in
+the origin's `s3-manager--operations', where it can be cancelled, and
+makes quitting Emacs ask.  ON-CANCEL is called, with no arguments, in
+place of the other callbacks when `s3-manager--interrupt' stopped it.
+
+BUFFER and GENERATION gate every callback but ON-CANCEL.  NAME labels
+the process.
 TIMEOUT is seconds, or nil to wait indefinitely."
   (let* ((argv (s3-manager--full-argv profile args))
          (label (or name "s3-aws"))
@@ -320,12 +364,24 @@ TIMEOUT is seconds, or nil to wait indefinitely."
                (with-current-buffer buf (buffer-string))
              ""))
          (deliver (err payload)
-           (when (s3-manager--current-p origin generation)
+           (cond
+            ((s3-manager--current-p origin generation)
              (with-current-buffer origin
                (if err
                    (s3-manager--safe-funcall
                     (or on-error #'s3-manager--report-error) err "on-error")
-                 (s3-manager--safe-funcall on-success payload "on-success")))))
+                 (s3-manager--safe-funcall on-success payload "on-success"))))
+            ;; No generation means someone asked for this, so a failure leaves a trace.
+            ((and err (not generation))
+             (s3-manager--record-error err (or operation label)))))
+         (cancelled (afters)
+           (s3-manager--cleanup proc)
+           (when on-cancel
+             (s3-manager--safe-funcall (lambda (_) (funcall on-cancel))
+                                       nil "on-cancel"))
+           (dolist (after afters)
+             (s3-manager--safe-funcall (lambda (_) (funcall after))
+                                       nil "after-cancel")))
          (dispatch ()
            ;; Only once both the process and its stderr pipe have finished.
            ;; Their sentinels fire in an order that varies run to run, so
@@ -333,6 +389,11 @@ TIMEOUT is seconds, or nil to wait indefinitely."
            ;; for exactly the failures stderr exists to report.
            (when (and main-done stderr-done (not dispatched))
              (setq dispatched t)
+             (s3-manager--forget-operation proc origin)
+             (if-let* ((afters (process-get proc 's3-cancelled)))
+                 (cancelled afters)
+               (dispatch-result))))
+         (dispatch-result ()
              (let ((stderr (s3-manager--redact (text stderr-buffer)))
                    (command (s3-manager--command-string argv)))
                (unwind-protect
@@ -349,8 +410,8 @@ TIMEOUT is seconds, or nil to wait indefinitely."
                                       stderr))
                               nil))
                     ((eql exit-code 130)
-                     ;; The CLI's SIGINT status -- not our own cancel, which
-                     ;; detaches sentinels first.  Delivered as a failure, not
+                     ;; The CLI's SIGINT status, from someone else: our own
+                     ;; cancels never reach here.  Delivered as a failure, not
                      ;; swallowed: callers release their state on that path,
                      ;; and skipping it left transfers counted forever and
                      ;; listings stuck loading.
@@ -381,7 +442,7 @@ TIMEOUT is seconds, or nil to wait indefinitely."
                             (eq (buffer-local-value 's3-manager--process origin)
                                 proc))
                    (with-current-buffer origin (setq s3-manager--process nil)))
-                 (s3-manager--cleanup proc))))))
+                 (s3-manager--cleanup proc)))))
       ;; Explicit pipe and sentinel: a buffer for :stderr, or no sentinel,
       ;; makes Emacs insert "Process ... finished" into text we report
       ;; verbatim.  :coding is not inherited -- without it CRs become newlines
@@ -392,10 +453,6 @@ TIMEOUT is seconds, or nil to wait indefinitely."
              :buffer stderr-buffer
              :noquery t
              :coding 'utf-8-unix
-             :filter (if (and on-progress (eq progress-stream 'stderr))
-                         (s3-manager--make-progress-filter
-                          on-progress origin generation)
-                       #'internal-default-process-filter)
              :sentinel (lambda (p _event)
                          (when (memq (process-status p)
                                      '(closed failed exit signal))
@@ -409,9 +466,9 @@ TIMEOUT is seconds, or nil to wait indefinitely."
                  :command argv
                  :stderr stderr-proc
                  :connection-type 'pipe
-                 :noquery t
+                 :noquery (not operation)
                  :coding '(utf-8-unix . utf-8-unix)
-                 :filter (if (and on-progress (eq progress-stream 'stdout))
+                 :filter (if on-progress
                              (s3-manager--make-progress-filter
                               on-progress origin generation)
                            #'internal-default-process-filter)
@@ -431,6 +488,11 @@ TIMEOUT is seconds, or nil to wait indefinitely."
       (process-put proc 's3-stdout-buffer stdout-buffer)
       (process-put proc 's3-stderr-buffer stderr-buffer)
       (process-put proc 's3-stderr-process stderr-proc)
+      (when (and operation (buffer-live-p origin))
+        (process-put proc 's3-operation operation)
+        (with-current-buffer origin
+          (push proc s3-manager--operations)
+          (force-mode-line-update)))
       (when (and register (buffer-live-p origin))
         (with-current-buffer origin (setq s3-manager--process proc)))
       (when timeout
@@ -450,6 +512,7 @@ TIMEOUT is seconds, or nil to wait indefinitely."
                 (set-process-filter stderr-proc #'ignore)
                 (when (process-live-p proc) (delete-process proc))
                 (setq dispatched t)
+                (s3-manager--forget-operation proc origin)
                 (deliver (list 's3-manager-timeout-error command nil
                                (format "No response after %s seconds" timeout))
                          nil)

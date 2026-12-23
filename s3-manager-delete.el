@@ -127,6 +127,7 @@ A failed request stops the run: its chunk and the rest stay undeleted."
        :profile profile
        :buffer (current-buffer)
        :name "s3-delete-objects"
+       :operation "deleting"
        :on-success
        (lambda (response)
          ;; delete-objects exits 0 even when individual keys fail, so the
@@ -178,6 +179,7 @@ A failed request stops the run: its chunk and the rest stay undeleted."
      :profile profile
      :buffer (current-buffer)
      :name "s3-delete-object"
+     :operation "deleting"
      :on-success (lambda (_response)
                    (message "S3: deleted %s" (s3-manager--uri bucket key))
                    (s3-manager--forget-marks
@@ -213,6 +215,7 @@ A failed request stops the run: its chunk and the rest stay undeleted."
      ;; so a large prefix was killed mid-delete and reported as a timeout.
      :timeout s3-manager-transfer-timeout
      :name "s3-rm-recursive"
+     :operation "deleting"
      :on-success (lambda (_output)
                    (message "S3: deleted everything under %s" uri)
                    (funcall refresh))

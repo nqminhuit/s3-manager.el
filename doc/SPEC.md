@@ -201,7 +201,7 @@ Return the process object, so the caller can cancel it."
    :buffer stdout-buffer
    :stderr stderr-pipe                  ; a process, never a buffer — §4.3
    :connection-type 'pipe
-   :noquery t
+   :noquery (not operation)             ; see below
    :coding '(utf-8-unix . utf-8-unix)
    :sentinel #'...))
 ```
@@ -210,7 +210,7 @@ Notes on each choice:
 
 - **`:connection-type 'pipe`** — a pty would mangle output (line-length
   wrapping, echo) and would make the CLI think it is interactive.
-- **`:noquery t`** — an in-flight listing must not block `C-x C-c`.
+- **`:noquery`** — `t` for listings and the version and profile probes, which must not block `C-x C-c`. Anything started with `:operation LABEL` is `nil`, so quitting Emacs asks: transfers, deletes, existence checks, dry runs and folder creation. Those processes are also listed, newest first, in the origin's buffer-local `s3-manager--operations`, from a successful `make-process` until they end in any way. A process that never started is never listed.
 - **`:coding '(utf-8-unix . utf-8-unix)`** — S3 keys may contain any UTF-8. The
   explicit `-unix` prevents CRLF translation from corrupting the JSON.
 - **`AWS_PAGER=`** — CLI v2 pipes output through a pager when it detects a
@@ -276,6 +276,8 @@ own coding system. §9.5 explains what breaks without it.
 `(delete-process MAIN)` also closes the stderr pipe and fires its sentinel, so
 cancellation needs no separate pipe teardown — but it does **not** kill either
 scratch buffer.
+
+A cancelled operation (§4.6.1) takes a third way through the barrier: neither success nor failure callback runs, only the cleanup and the cancel thunks, and these run even when the origin buffer is dead. A failure whose origin buffer is dead, on a request with no generation, is still recorded in `*S3 Manager Error*`.
 
 The `finish` closure must kill both temporary buffers exactly once. Leaking
 these buffers is the most likely resource bug in this package; the ERT suite
@@ -415,9 +417,11 @@ progress once the buffer moved on; that is wrong. The mode-line indicator
 describes the *transfer*, not the listing, and a download that keeps running
 while the user browses elsewhere in the same bucket should keep reporting —
 otherwise the feedback disappears for the entire remainder of a long transfer.
-Killing the buffer still stops it, via the `buffer-live-p` half of the guard.
+Killing the buffer is different. A buffer-local `kill-buffer-query-functions` entry asks `yes-or-no-p` when `s3-manager--operations` is not empty: yes cancels them all and kills the buffer, no keeps it. Without the question a batch would stop half way with nothing said.
 
-Concurrent transfers are **counted**, not flagged, so that one finishing does
+`C-c C-k` (`s3-manager-cancel`) does the same without killing anything. `s3-manager--interrupt` sends SIGINT, which lets the CLI abort multipart uploads and remove partial files where SIGKILL would not, and deletes the process and its stderr pipe if either is still alive after 5 seconds. No continuation runs, so a batch stops. When the last one has ended the profile's cache is purged and the listing re-read: what was already done stays done.
+
+Running operations are **listed**, not flagged, so that one finishing does
 not clear an indicator another still needs.
 
 Progress lines are condensed before display: the CLI emits
@@ -427,7 +431,7 @@ and anything unrecognised is truncated.
 
 `(add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)` in the mode body kills
 any in-flight *listing* when the buffer dies — without it, `:noquery t` means an
-orphaned `aws` will not even prompt at Emacs exit.
+orphaned `aws` will not even prompt at Emacs exit. Listings are not operations and are never asked about.
 
 ### 4.6 Cancellation and stale responses
 
@@ -818,7 +822,9 @@ same rule.
 (defvar-local s3-manager--status    'ready) ; `loading' | `ready' | `error'
 (defvar-local s3-manager--generation 0)
 (defvar-local s3-manager--process   nil)
-(defvar-local s3-manager--transfer-status nil) ; string for mode-line-process
+(defvar-local s3-manager--transfer-status nil) ; latest progress line
+(defvar-local s3-manager--operations nil)       ; live processes, newest first
+(defvar-local s3-manager--batch-progress nil)   ; (DONE . TOTAL) or nil
 ```
 
 ### 8.3 History and `^`
@@ -852,6 +858,8 @@ the entries are stale, so a count of them would be.
 The two kinds are counted apart because `x` acts on one of those numbers and
 on no part of the other; one combined figure would correspond to no command.
 
+Running operations are shown in the mode line, not here: ` [TEXT]` for one, ` [N: TEXT]` for several, ` [DONE/TOTAL: TEXT]` during a batch. TEXT is the latest transfer status, or the newest operation's label ("deleting", "checking" …) when there is none.
+
 ---
 
 ## 9. `s3-manager-mode`
@@ -865,9 +873,9 @@ on no part of the other; one combined figure would correspond to no command.
          ("Modified" 20 t)])
   (setq tabulated-list-padding 2)          ; mark column, as in package-menu
   (setq-local revert-buffer-function #'s3-manager--revert)
-  (setq-local mode-line-process '(s3-manager--transfer-status
-                                  ("[" s3-manager--transfer-status "]")))
+  (setq-local mode-line-process '(:eval (s3-manager--mode-line-status)))  ; §8.4
   (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)
+  (add-hook 'kill-buffer-query-functions #'s3-manager--confirm-kill nil t)  ; §4.6.1
   (tabulated-list-init-header))
 ```
 
@@ -1035,16 +1043,13 @@ objects — which is `x`'s job with a different flag. Keeping `D` at point
 preserves one clean invariant: it is always exactly the thing under the cursor.
 Recorded as a decision, not an omission.
 
-### 9.3.2 Sequencing a batch
+### 9.3.2 Running a batch
 
-`s3-manager--run-sequentially` runs one item at a time and reports how many
-failed; `s3-manager--batch-summary` says so. Sequential rather than parallel:
-each transfer is an `aws` process holding a pipe and two buffers, and one
-listing can hand this every object it shows. A queue with a width is §17's
-work.
+`s3-manager--run-batch` runs at most `s3-manager-batch-jobs` items at once (default 4), starting them in order, and reports how many failed; `s3-manager--batch-summary` says so. Bounded rather than all at once: each transfer is an `aws` process holding a pipe and two buffers, and one listing can hand this every object it shows. After each completion but the last it says `S3: 3 of 20 done`.
 
-`START` receives one item and a continuation it must call exactly once on both
-paths, or the batch stops there with the rest unattempted and no summary.
+`START` receives one item and a continuation to call when the item ends. A `START` that signals counts as a failed item, and a second call of the continuation is ignored. Items that end at once are taken by a loop, not by recursion, so thousands of them cannot overflow the stack. A cancelled item never calls its continuation, which is what stops the batch.
+
+Existence checks go through the same driver at a fixed width of 8 and say nothing about their position. Fixed, because a check transfers nothing: CLI start-up is nearly all its cost, so there is no bandwidth or disk to tune for. Their answers are collected and returned in the order the keys were given, so the question stays reproducible.
 
 `s3-manager--delete-chunks` is deliberately *not* folded into this: it counts
 per-key errors out of one response rather than per-job failures, and stops at
@@ -1104,10 +1109,7 @@ nothing. The measured stream split for the `s3` transfer commands is:
 | `s3api get-object` | success | JSON metadata blob | *(empty)* |
 | `s3api get-object` | failure | *(empty)* | `\nAn error occurred (…)…` |
 
-This is the opposite arrangement from `s3api`, and it means the transport
-primitive needs a per-invocation choice of **which stream feeds the progress
-filter**: stdout for `s3` subcommands, stderr for everything else. The stderr
-pipe of §4.3 still exists in both cases, because that is where errors go.
+This is the opposite arrangement from `s3api`. Only `s3` subcommands emit progress, so the progress filter is always on stdout. The stderr pipe of §4.3 still exists, because that is where errors go.
 
 A single sample line, through a pipe, with `cat -A`:
 
@@ -1121,8 +1123,8 @@ exactly the failure §9.5.1 describes from the other direction.
 
 The filter splits incoming text on `[\r\n]`, keeps the final non-empty segment,
 and assigns it to `s3-manager--transfer-status`, which `mode-line-process`
-displays. Progress text is never inserted into a buffer, so a long transfer
-costs no memory and scrolls nothing. On completion the variable is reset to nil.
+displays. With a progress filter installed, stdout is not stored at all, so a long transfer
+costs no memory and scrolls nothing. The variable is reset to nil when the last running operation ends.
 
 `--progress-multiline` emits `\n`-separated progress instead and is a legitimate
 simpler alternative; it is not chosen here because the CR form lets the mode
@@ -1164,14 +1166,8 @@ and preserved CRs *look* stripped.
 - **Carry a remainder across chunks.** Filter chunk boundaries do not align with
   CR boundaries on a real transfer; a segment will be split. Prepend the
   unterminated tail of the previous chunk to the next.
-- **Retain nothing unbounded.** Progress ticks (segments beginning `Completed `)
-  update the mode line and are then discarded. Keep at most the last ~50
-  *non-progress* segments — from either stream — for the error report.
-  Retention is O(50) regardless of transfer size.
-- **Throttle both ends.** `force-mode-line-update` at aws's native tick rate
-  causes visible redisplay churn: throttle repaints to ~0.2 s, and pass
-  `--progress-frequency 1` (verified present in `aws s3 cp --help`) to reduce
-  the source rate.
+- **Retain nothing.** Each segment updates the mode line and is discarded. Only the unterminated tail is carried. stderr is kept whole for the error report.
+- **Throttle at the source.** `--progress-frequency 1` (verified present in `aws s3 cp --help`) limits how often the CLI reports; every reported segment repaints the mode line.
 - **Do not pass `--quiet` or `--only-show-errors` to `s3 cp`.** Both suppress
   progress output entirely, which is the thing being captured.
 
@@ -1210,6 +1206,7 @@ only the flags. See §9.3.1 for why those are not the same set.
 | `D` | `s3-manager-delete` | delete entry at point immediately (confirm) |
 | `n` / `p` | next / previous line | |
 | `!` | `s3-manager-show-errors` | display the accumulated failure reports (§12) |
+| `C-c C-k` | `s3-manager-cancel` | cancel the operations running from this buffer (§4.6.1) |
 | `q` | `quit-window` | |
 
 Unbound, `M-x` only: `s3-manager-upload-dry-run`,
@@ -1221,7 +1218,7 @@ Unbound, `M-x` only: `s3-manager-upload-dry-run`,
 `s3-manager-list-profiles`,
 `s3-manager-view` (what `RET` dispatches to for a small object, §11.7).
 
-That is 30 interactive commands in all, `s3-manager` and `s3-manager-mode`
+That is 31 interactive commands in all, `s3-manager` and `s3-manager-mode`
 included — the surface §17 says a 1.0 would freeze.
 
 `RET` on an object **views** it; it does not download. A `RET` that silently
@@ -1546,6 +1543,8 @@ only when `Size` is below a threshold:
 Above the threshold, `RET` reports the size and suggests `C`. This keeps the
 most-pressed key from ever being an unbounded operation.
 
+The copy takes over the selected window only if that window still shows the listing it was opened from and no minibuffer is active. Otherwise the windows are left alone and a message names the buffer: a download that finishes late must not replace what the user is typing in. Cancelling it removes the temporary directory.
+
 ---
 
 ### 11.8 Upload
@@ -1658,10 +1657,10 @@ window.
   apart and naming the keys that already exist; with a directory it says that
   existing objects under directories are replaced unchecked. A
   probe per file is bounded and cheap beside the transfer; a prompt per file is
-  not. Probes are sequential, so the question is reproducible.
+  not. Probes run several at once (§9.3.2) and report in file order, so the question is reproducible.
 - **Remote sources are refused** before anything starts: `aws` cannot read a
   TRAMP path, and `default-directory` is pinned to a local directory anyway.
-- **One transfer per file** — `s3 cp` takes one source — and **one refresh**
+- **One transfer per file** — `s3 cp` takes one source — `s3-manager-batch-jobs` at a time, and **one refresh**
   when the last lands.
 - **A batch is not atomic.** Failures are counted and reported individually,
   never folded into a total.
@@ -2375,8 +2374,8 @@ They are listed so that "covered" is never mistaken for "tried".
 | ~~0.5.0~~ | ~~General marks~~ | **Shipped** — §9.3, §9.3.1 |
 | 0.6.0 | Idle-based transfer watchdog, and the cleanup defects on the same code path | Partly — see §11.8; the current answer is no timeout at all |
 | 0.7.0 | Close the live verification debt | Yes — §16 already names every item; what is missing is having run them |
-| 1.0.0 | Stable public API | Partly — §10 names the 30 commands and the 12 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
-| post-1.0 | Concurrent transfer queue | Yes — transport is already async; needs a scheduler over it, not a rewrite |
+| 1.0.0 | Stable public API | Partly — §10 names the 31 commands and the 13 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
+| ~~post-1.0~~ | ~~Concurrent transfer queue~~ | **Shipped** — §9.3.2 |
 | post-1.0 | Metadata, versions, ACL | Partly — needs extra columns; `s3api head-object` is already used by the upload probe |
 
 **No seam is left** for: a native AWS SDK (would replace the transport layer

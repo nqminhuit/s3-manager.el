@@ -61,11 +61,14 @@ CLI's own failure would be mystifying."
 
 (defun s3-manager--repeated (names)
   "Return the members of NAMES appearing more than once, each named once."
-  (seq-uniq (seq-filter (lambda (name)
-                          (> (seq-count (lambda (other) (equal other name))
-                                        names)
-                             1))
-                        names)))
+  (let ((counts (make-hash-table :test #'equal)))
+    (dolist (name names)
+      (cl-incf (gethash name counts 0)))
+    ;; Removed once taken, which keeps each once, in first-appearance order.
+    (seq-filter (lambda (name)
+                  (prog1 (> (gethash name counts 0) 1)
+                    (remhash name counts)))
+                names)))
 
 (defun s3-manager--read-destination-file (name)
   "Read a local destination for an object called NAME."
@@ -199,7 +202,7 @@ stand-in."
    entries))
 
 (defun s3-manager--download-batch (entries)
-  "Download ENTRIES into one local directory, one transfer at a time.
+  "Download ENTRIES into one local directory, several at a time.
 One prompt for the directory and at most one for overwriting: a probe
 per object is bounded, a prompt per object is not."
   (let* ((total (length entries))
@@ -230,7 +233,7 @@ per object is bounded, a prompt per object is not."
                            lead
                            (mapcar #'file-name-nondirectory existing) nil))
           (user-error "Download aborted")))
-      (s3-manager--run-sequentially
+      (s3-manager--run-batch
        jobs
        (lambda (job done)
          (s3-manager--transfer (nth 1 job) (nth 2 job)
@@ -459,14 +462,14 @@ A visible one wins, so the window layout picks the destination."
      " and ")))
 
 (defun s3-manager--upload-batch (sources prefix)
-  "Upload SOURCES into PREFIX one at a time, refreshing when the last lands."
+  "Upload SOURCES into PREFIX, refreshing when the last lands."
   (let ((total (length sources))
         (bucket s3-manager--bucket)
         ;; Now, while each source can still be told from a directory.
         (keys (mapcar (lambda (source)
                         (s3-manager--upload-key source prefix))
                       sources)))
-    (s3-manager--run-sequentially
+    (s3-manager--run-batch
      sources
      (lambda (source done)
        (let* ((recursive (file-directory-p source))
@@ -514,7 +517,7 @@ file is not."
         (message "S3: checking %s..."
                  (s3-manager--count (length keys) "destination"))
         (s3-manager--probe-each
-         s3-manager--bucket keys nil nil
+         s3-manager--bucket keys
          (lambda (existing unchecked)
            (s3-manager--prompt-later
             origin

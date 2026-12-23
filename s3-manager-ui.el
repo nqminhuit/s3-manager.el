@@ -38,6 +38,7 @@
 (declare-function s3-manager-delete "s3-manager-delete" ())
 (declare-function s3-manager-execute "s3-manager-delete" ())
 (declare-function s3-manager-view "s3-manager-view" ())
+(declare-function s3-manager-cancel "s3-manager-operation" ())
 
 (defun s3-manager--mode-line-status ()
   "Return the `mode-line-process' fragment for this buffer."
@@ -46,15 +47,21 @@
      ('loading " [loading]")
      ('error (propertize " [error]" 'face 'error))
      (_ ""))
-   (when (and (> s3-manager--transfers 0) s3-manager--transfer-status)
-     (format " [%s%s]"
-             (if (> s3-manager--transfers 1)
-                 (format "%d: " s3-manager--transfers)
-               "")
-             ;; `mode-line-process' re-reads a string from :eval as a
-             ;; construct, and progress lines carry object keys: an upload of
-             ;; "sale-50%-off.png" would render `%-' as padding.
-             (s3-manager--quote-percent s3-manager--transfer-status)))))
+   (when s3-manager--operations
+     (let ((running (length s3-manager--operations))
+           (text (or s3-manager--transfer-status
+                     (process-get (car s3-manager--operations) 's3-operation))))
+       (format " [%s%s]"
+               (cond
+                (s3-manager--batch-progress
+                 (format "%d/%d: " (car s3-manager--batch-progress)
+                         (cdr s3-manager--batch-progress)))
+                ((> running 1) (format "%d: " running))
+                (t ""))
+               ;; `mode-line-process' re-reads a string from :eval as a
+               ;; construct, and progress lines carry object keys: an upload of
+               ;; "sale-50%-off.png" would render `%-' as padding.
+               (s3-manager--quote-percent text))))))
 
 (defun s3-manager--mark-summary ()
   "Return what this buffer's marks add up to, or nil when there are none.
@@ -140,7 +147,8 @@ off screen -- state nobody can see must not be state a command acts on."
   "x" #'s3-manager-execute
   "D" #'s3-manager-delete
   "P" #'s3-manager-upload
-  "!" #'s3-manager-show-errors)
+  "!" #'s3-manager-show-errors
+  "C-c C-k" #'s3-manager-cancel)
 
 ;; Evil's state maps outrank a major-mode map and its normal state binds nearly
 ;; every key above, so without this the keymap is dead under Evil.  nil covers
@@ -174,7 +182,27 @@ off screen -- state nobody can see must not be state a command acts on."
   (setq-local mode-line-process '(:eval (s3-manager--mode-line-status)))
   ;; Killing the buffer mid-request would otherwise orphan an `aws' process
   ;; that :noquery t stops Emacs even asking about at exit.
-  (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t))
+  (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)
+  (add-hook 'kill-buffer-query-functions #'s3-manager--confirm-kill nil t))
+
+
+;;;; Killing
+
+(defun s3-manager--confirm-kill ()
+  "Ask before killing a buffer with operations running, and cancel them.
+On `kill-buffer-query-functions': nil keeps the buffer."
+  (or (null s3-manager--operations)
+      (let ((one (null (cdr s3-manager--operations))))
+        (when (yes-or-no-p
+               (format "%s %s still running (%s).  Cancel %s and kill this buffer? "
+                       (s3-manager--count (length s3-manager--operations)
+                                          "S3 operation")
+                       (if one "is" "are")
+                       (s3-manager--operation-labels)
+                       (if one "it" "them")))
+          (dolist (proc s3-manager--operations)
+            (s3-manager--interrupt proc nil))
+          t))))
 
 
 ;;;; Guards

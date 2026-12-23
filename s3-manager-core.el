@@ -68,6 +68,11 @@ entirely, recursive included."
   :type '(choice (integer :tag "Bytes")
                  (const :tag "Never offer" nil)))
 
+(defcustom s3-manager-batch-jobs 4
+  "How many items of a batch are transferred at once.
+Each one is an `aws' process of its own."
+  :type 'integer)
+
 (defcustom s3-manager-cache-max-entries 200
   "Maximum number of listings held in the cache.
 Bounds what a deep tree walk can retain.  Nothing expires on a timer;
@@ -329,10 +334,11 @@ The weaker form of `s3-manager--restore-target', which compares whole
 entries: an uploaded object's Size and LastModified are the server's, so
 no entry for it can be synthesized in advance.  The key can.")
 
-(defvar-local s3-manager--transfers 0
-  "Number of transfers started from this buffer that are still running.
-Counted rather than flagged so that finishing one does not hide the
-progress of another still going.")
+(defvar-local s3-manager--operations nil
+  "Live processes of the operations started from this buffer, newest first.")
+
+(defvar-local s3-manager--batch-progress nil
+  "Cons (DONE . TOTAL) while a batch runs from this buffer, else nil.")
 
 (defvar-local s3-manager--transfer-status nil
   "Most recent progress line from a running transfer, or nil.")

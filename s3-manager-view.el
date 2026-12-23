@@ -83,8 +83,10 @@ different prefixes cannot collide."
     ;; copy cannot keep it alive.  It holds nothing else.
     (s3-manager--view-discard (file-name-directory s3-manager--view-file))))
 
-(defun s3-manager--display-view (file uri)
-  "Show FILE, a local copy of URI, in a read-only buffer."
+(defun s3-manager--display-view (file uri &optional listing key)
+  "Show FILE, a local copy of URI, in a read-only buffer.
+LISTING is the buffer KEY was opened from: once the selected window has
+left it, the copy is only announced."
   (let ((buffer
          ;; Untrusted bytes: a `-*- ... -*-' cookie or file-local section in
          ;; them would otherwise be applied.  (Phrase not spelled verbatim --
@@ -107,8 +109,12 @@ different prefixes cannot collide."
       (add-hook 'kill-buffer-hook #'s3-manager--view-cleanup nil t)
       (read-only-mode 1))
     ;; Same window, like `dired-find-file': `RET' is one key for both
-    ;; descending and viewing.
-    (pop-to-buffer-same-window buffer)))
+    ;; descending and viewing.  Unless the user has since moved on.
+    (if (or (null listing)
+            (and (eq (window-buffer (selected-window)) listing)
+                 (not (active-minibuffer-window))))
+        (pop-to-buffer-same-window buffer)
+      (message "S3: %s is open in buffer %s" key (buffer-name buffer)))))
 
 (defun s3-manager-view ()
   "Open the object at point in a read-only buffer."
@@ -128,15 +134,19 @@ different prefixes cannot collide."
                   (s3-manager--format-size size)))))
       (let* ((key (s3-manager-entry-key entry))
              (uri (s3-manager--s3-uri key))
-             (destination (s3-manager--view-destination entry)))
+             (destination (s3-manager--view-destination entry))
+             (listing (current-buffer))
+             (discard (lambda ()
+                        (s3-manager--view-discard
+                         (file-name-directory destination)))))
         (s3-manager--transfer
          ;; The same argv as a download, because that is what this is: the
          ;; only difference is where it lands and what happens next.
          (s3-manager--get-args uri destination)
          (format "opening %s" key)
-         (lambda () (s3-manager--display-view destination uri))
-         (lambda ()
-           (s3-manager--view-discard (file-name-directory destination))))))))
+         (lambda () (s3-manager--display-view destination uri listing key))
+         discard
+         discard)))))
 
 (provide 's3-manager-view)
 

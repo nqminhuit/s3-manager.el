@@ -247,7 +247,7 @@ and is called on failure too."
      ;; Also on failure: `aws s3' exits 1 or 2 having done part of the work,
      ;; so both listings have changed even though the command failed.
      (if done
-         ;; No part-way message in a batch: the next job announces itself at
+         ;; No part-way message in a batch: other jobs announce themselves at
          ;; once, so this would print out of order and be overwritten.  The
          ;; summary counts the failures and names the report.
          (funcall done nil)
@@ -282,7 +282,6 @@ offer, probe, confirm, run."
                (s3-manager--count total "destination"))
       (s3-manager--probe-each
        (s3-manager-job-bucket (car jobs)) (mapcar #'s3-manager-job-key jobs)
-       nil nil
        (lambda (existing unchecked)
          (s3-manager--prompt-later
           origin
@@ -296,9 +295,9 @@ offer, probe, confirm, run."
           (s3-manager--job-verb (car jobs) t)))))))
 
 (defun s3-manager--run-copies (jobs)
-  "Run JOBS one at a time, refreshing what they touched once at the end."
+  "Run JOBS, refreshing what they touched once at the end."
   (let ((total (length jobs)))
-    (s3-manager--run-sequentially
+    (s3-manager--run-batch
      jobs
      (lambda (job done) (s3-manager--copy-start job done))
      (lambda (failed)
