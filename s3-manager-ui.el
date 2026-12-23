@@ -186,6 +186,9 @@ The result is %-quoted."
       ;; Inherited, but Evil's own `q' and `S' are useless in a read-only buffer.
       (dolist (key '("q" "S"))
         (keymap-set own key (keymap-lookup s3-manager-mode-map key nil t)))
+      ;; Evil keeps `w' as a motion, unless the user has put something else there.
+      (when (eq (keymap-lookup own "w") #'s3-manager-copy-uri)
+        (keymap-unset own "w" t))
       (setq own (assq-delete-all 'menu-bar own))
       (define-key own [override-state] 'all)
       (setcdr s3-manager--evil-map (cdr own))))

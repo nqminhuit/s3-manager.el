@@ -1065,7 +1065,7 @@ and preserved CRs *look* stripped.
 | `C` | `s3-manager-copy` | copy to the other window: Dired, or nothing there, → download; an S3 listing → server-side (§11.10) |
 | `c` | `s3-manager-copy-to` | copy to a prompted S3 location (§11.10) |
 | `r` / `R` | `s3-manager-rename` | rename, or move elsewhere in S3 (§11.10); `R` as in Dired |
-| `w` | `s3-manager-copy-uri` | put the `s3://` URI in the kill ring, one per line for marked objects; as in Dired |
+| `w` | `s3-manager-copy-uri` | put the `s3://` URI in the kill ring, one per line for marked objects; as in Dired. Under Evil `w` stays a motion |
 | `P` | `s3-manager-upload` | upload a local file, or a directory recursively (§11.8) |
 | `m` | `s3-manager-mark` | mark for `C`/`c`/`r`/`w` and the downloads, move down |
 | `d` | `s3-manager-mark-delete` | flag for deletion, move down |
