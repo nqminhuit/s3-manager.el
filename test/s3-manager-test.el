@@ -5114,7 +5114,7 @@ would miss an existing destination entirely."
           (s3-manager-test--in-object-buffer
             (cl-letf (((symbol-function 'read-file-name)
                        (lambda (&rest _) source))
-                      ((symbol-function 'y-or-n-p) (lambda (&rest _) nil))
+                      ((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
                       ((symbol-function 'message) #'ignore))
               (s3-manager-test--with-fake-aws
                   (:stdout "" :argv-file argv-file
@@ -6307,7 +6307,7 @@ changed, personal configuration would silently stop taking effect."
         (s3-manager-test--in-object-buffer
           (s3-manager-test--goto-object)
           (s3-manager-test--copying-to "s3://media/backup/README.md"
-            (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil))
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
                       ((symbol-function 'message) #'ignore))
               (s3-manager-test--with-fake-aws
                   (:stdout "" :argv-file argv-file
