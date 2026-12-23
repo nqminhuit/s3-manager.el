@@ -83,8 +83,8 @@ do not apply, so neither key may be assumed to exist."
 ;; on MinIO and on AWS are different buckets.
 ;;
 ;; Invalidation is explicit only.  A listing that disagrees with itself
-;; depending on wall-clock time is worse than one stale until asked, and `g'
-;; is one keystroke.
+;; depending on wall-clock time is worse than one stale until asked with
+;; `g r'.
 
 (cl-defstruct (s3-manager-page (:constructor s3-manager-page--create)
                                (:copier nil))

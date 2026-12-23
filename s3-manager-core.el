@@ -46,7 +46,7 @@ Takes precedence over `s3-manager-endpoint-url' for matching profiles."
 
 (defcustom s3-manager-page-size 1000
   "Number of entries fetched per listing request.
-Passed as `--max-keys', which counts objects and prefixes together.
+Sent as MaxKeys, which counts objects and prefixes together.
 `--max-items' cannot be used in its place: it drops CommonPrefixes.
 Measured in spec section 5.3.1."
   :type 'integer)
@@ -58,8 +58,8 @@ Measured in spec section 5.3.1."
 (defcustom s3-manager-view-max-size (* 10 1024 1024)
   "Largest object, in bytes, that RET will open in a buffer.
 RET is the most frequently pressed key here, so it must never be
-unbounded.  Anything larger is refused with a pointer at
-`s3-manager-get'."
+unbounded.  Anything larger is refused with a pointer at the key that
+downloads it."
   :type 'integer)
 
 (defcustom s3-manager-large-transfer-size (* 100 1024 1024)

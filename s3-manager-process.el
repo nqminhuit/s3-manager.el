@@ -71,7 +71,8 @@ the subprocess in $HOME without a word, and a deleted one makes
   "Signal a `user-error' unless a usable AWS CLI is installed.
 
 Synchronous, and therefore not used on the interactive path: see
-`s3-manager--check-executable'."
+`s3-manager--check-executable'.
+Has no caller yet: kept for 0.6.0 to wire in."
   (let ((version (s3-manager--cli-version)))
     (cond
      ((eq version 'missing)

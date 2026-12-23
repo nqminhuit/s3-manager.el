@@ -1,8 +1,6 @@
 # `s3-manager.el` — Specification
 
-Status: **Describes v0.5.0.** One living document rather than one per release:
-superseded decisions are marked in place, and the text as it stood for an
-earlier release is recoverable from that release's tag.
+Status: **Describes the current source:** `Version:` 0.5.0 and the changes made since that release. One living document rather than one per release; the text as it stood for an earlier release is recoverable from that release's tag.
 
 > This document is written to be implemented without re-deciding anything.
 > Where a plausible design was considered and rejected, it is recorded as a
@@ -37,9 +35,10 @@ rewrite rather than a patch:
 - Download a single object.
 - Download a prefix recursively.
 - Delete a single object.
-- Delete marked objects in a batch (Dired semantics).
+- Delete flagged objects in a batch (Dired semantics).
 - Delete a prefix recursively.
 - View a small object in a read-only buffer.
+- Create a folder (§11.12).
 - Structured error reporting that preserves the CLI's own stderr.
 
 ### 1.3 Explicitly out of scope
@@ -67,12 +66,7 @@ AWS CLI   >= 2.13.0
 `json-parse-buffer`. (Verified present on the dev machine, Emacs 31.1:
 `json-parse-buffer`, `cl-lib`, `tabulated-list`.)
 
-**AWS CLI 2.13.0**, not merely "2.x". The `endpoint_url`
-key in `~/.aws/config` (§7.3) and the `AWS_ENDPOINT_URL` environment variable
-were introduced in CLI 2.13.0. On 2.0–2.12 the package still works, but
-config-file endpoints are silently ignored by the CLI, which produces the
-confusing symptom of every request going to `amazonaws.com`. The package must
-therefore refuse to run below 2.13.0 rather than let the user debug that.
+**AWS CLI 2.13.0**, not merely "2.x". The `endpoint_url` key in `~/.aws/config` (§7.3) and the `AWS_ENDPOINT_URL` environment variable were introduced in CLI 2.13.0. On 2.0–2.12 the package still works, but config-file endpoints are silently ignored by the CLI, which produces the confusing symptom of every request going to `amazonaws.com`. The package therefore warns about an older CLI (§2.2); it does not refuse to run.
 
 ### 2.1 Emacs library requirements
 
@@ -81,6 +75,8 @@ therefore refuse to run below 2.13.0 rather than let the user debug that.
 (require 'tabulated-list)
 (require 'subr-x)
 (require 'seq)
+(require 'easymenu)        ; the S3 menu
+(require 'eldoc)           ; full URI of a row wider than the window
 ```
 
 `(require 'json)` is deliberately **absent**. `json-parse-buffer` is a native C
@@ -109,34 +105,23 @@ No third-party dependencies (`dash`, `s`, `transient`, `magit`).
   :type 'file :group 's3-manager)
 ```
 
-On the first invocation of `s3-manager` in a session, and never again:
+`s3-manager`, `s3-manager-switch-profile` and `s3-manager-list-profiles` do two things first:
 
-1. `(executable-find s3-manager-aws-program)` — if nil:
+1. `(executable-find s3-manager-aws-program)`, every time. If nil:
 
    ```
-   S3 Manager: AWS CLI executable not found ("aws").
-   Install AWS CLI v2, or set `s3-manager-aws-program'.
+   S3 Manager: AWS CLI not found (aws).  Install AWS CLI v2, or set `s3-manager-aws-program'
    ```
 
-2. **[CORRECTED]** Confirm the version **asynchronously**. An earlier version
-   of this section called `aws --version` synchronously, on the grounds that it
-   is "local, sub-100ms, and everything depends on its result". Two of those
-   three are false: it was measured at **0.554s** — it is Python interpreter
-   startup, not a local file read — and it runs on the very first keystroke of
-   a session, so paying it synchronously breaks the one promise the package
-   makes. `executable-find` (0.00007s) covers the common failure of the CLI not
-   being installed; the version becomes a background `display-warning` rather
-   than a refusal, which is proportionate given the only consequence of an
-   older CLI is that config-file endpoints are ignored. Output format is a
-   single line:
+2. Confirm the version **asynchronously**, until one probe of that program has succeeded: `aws --version` was measured at **0.554s**, Python interpreter startup that would otherwise be paid on the first keystroke of a session, while `executable-find` costs 0.00007s. A version below 2.13.0 is a `display-warning`, not a refusal. Output format is a single line:
 
    ```
    aws-cli/2.33.30 Python/3.13.11 Linux/7.0.0-30-generic exe/x86_64.ubuntu.24
    ```
 
-   Parse with `"\\`aws-cli/\\([0-9]+\\)\\.\\([0-9]+\\)\\.\\([0-9]+\\)"`. Compare
-   against 2.13.0 using `version<`. Cache the result in
-   `s3-manager--cli-version` so the check runs once per session.
+   Parse with `"aws-cli/\\([0-9]+\\(?:\\.[0-9]+\\)*\\)"` and compare against 2.13.0 using `version<`. The result is cached in `s3-manager--cli-version` as `(PROGRAM . VERSION)`, successes only.
+
+`s3-manager--check-cli`, a synchronous form of both checks that refuses an old CLI, has no caller yet; it is kept for 0.6.0.
 
 ---
 
@@ -157,8 +142,7 @@ Three layers, strictly separated. Each layer may only call downward.
 └─────────────────────────────────────────────────────┘
 ```
 
-The value of this split is testability: the entire Model and UI layer is
-exercised in tests by replacing exactly one function (§15).
+Running operations (`s3-manager-operation.el`) and the features built on them sit above the UI layer; §14 lists the files, and the two places where a lower one names a higher one. The tests drive all of it against a fake `aws` program (§15).
 
 ---
 
@@ -166,27 +150,20 @@ exercised in tests by replacing exactly one function (§15).
 
 ### 4.1 The primitive
 
-Every interaction with the CLI goes through one function. There are no
-exceptions other than the `--version` check in §2.2.
+Every interaction with the CLI that the package makes goes through one function, the version probe of §2.2 included. The one synchronous call, in `s3-manager--cli-version`, serves only the unwired `s3-manager--check-cli`.
 
 ```elisp
-(cl-defun s3-manager--aws-async (args &key on-success on-error name parse)
-  "Run the AWS CLI asynchronously with ARGS, a list of strings.
-
-ARGS are passed as an argument vector — never through a shell.
-ARGS is the *service* invocation only, e.g. ("s3api" "list-buckets");
-the global flags for PROFILE are prepended by this function, not by
-the caller.  See §11.1 for why.
-
-On exit code 0, call ON-SUCCESS with the parsed stdout: an alist when
-PARSE is non-nil (the default), or the raw string when PARSE is nil.
-
-On any non-zero exit code, call ON-ERROR with a plist:
-  (:argv ARGV :exit-code N :stderr STRING :stdout STRING)
-
-Return the process object, so the caller can cancel it."
+(cl-defun s3-manager--aws-async (args
+                                 &key profile register
+                                 on-success on-error on-progress on-cancel
+                                 operation (parse t)
+                                 name buffer generation
+                                 (timeout s3-manager-timeout))
+  "Run the AWS CLI with ARGS asynchronously.  Return the process."
   ...)
 ```
+
+ARGS is the *service* invocation only, e.g. `("s3api" "list-buckets")`, passed as an argument vector and never through a shell; PROFILE's global flags are prepended by this function (§11.1). On exit code 0, ON-SUCCESS gets the parsed stdout, an alist when PARSE is non-nil and the raw string when nil. Otherwise ON-ERROR, by default `s3-manager--report-error`, gets `(CONDITION COMMAND EXIT-CODE DETAIL)`. REGISTER records the process for `s3-manager--cancel`; ON-PROGRESS, OPERATION and ON-CANCEL are described in §4.6.1. BUFFER and GENERATION gate every callback but ON-CANCEL (§4.6). TIMEOUT is in seconds, nil to wait indefinitely.
 
 ### 4.2 Process construction
 
@@ -196,8 +173,8 @@ Return the process object, so the caller can cancel it."
                                      "AWS_CLI_AUTO_PROMPT=off")
                                    process-environment)))
   (make-process
-   :name (or name "s3-manager")
-   :command (cons s3-manager-aws-program args)
+   :name (or name "s3-aws")
+   :command argv                        ; (s3-manager--full-argv profile args)
    :buffer stdout-buffer
    :stderr stderr-pipe                  ; a process, never a buffer — §4.3
    :connection-type 'pipe
@@ -248,8 +225,8 @@ code. A naive implementation that dispatches from the main sentinel reports an
 so dispatch happens only once both have finished:
 
 ```elisp
-(let* ((stdout-buf (generate-new-buffer " *s3-aws-out*" t))
-       (stderr-buf (generate-new-buffer " *s3-aws-err*" t))
+(let* ((stdout-buf (generate-new-buffer (format " *%s-out*" label) t))
+       (stderr-buf (generate-new-buffer (format " *%s-err*" label) t))
        (exit-code nil) (main-done nil) (err-done nil))
   (cl-labels
       ((finish ()
@@ -258,7 +235,7 @@ so dispatch happens only once both have finished:
            ...)))
     (let ((stderr-proc
            (make-pipe-process
-            :name " *s3-aws-err*"
+            :name (format " *%s-stderr*" label)
             :buffer stderr-buf
             :noquery t
             :coding 'utf-8-unix          ; MANDATORY — see §9.5
@@ -279,9 +256,7 @@ scratch buffer.
 
 A cancelled operation (§4.6.1) takes a third way through the barrier: neither success nor failure callback runs, only the cleanup and the cancel thunks, and these run even when the origin buffer is dead. A failure whose origin buffer is dead, on a request with no generation, is still recorded in `*S3 Manager Error*`.
 
-The `finish` closure must kill both temporary buffers exactly once. Leaking
-these buffers is the most likely resource bug in this package; the ERT suite
-asserts on buffer count around a stubbed request (§15).
+Dispatch must kill both temporary buffers exactly once (`s3-manager--cleanup`). Leaking these buffers is the most likely resource bug in this package; the ERT suite asserts on buffer count around a request (§15).
 
 Buffer names begin with a space so they never appear in the buffer list, and are
 created with `INHIBIT-BUFFER-HOOKS` (`t` as the second argument to
@@ -309,18 +284,9 @@ list-objects-v2` prints *nothing at all* for a prefix with no matches, and
 (verified). Without the guard, every empty directory in the browser raises an
 error.
 
-Rationale for the parse options: alists with symbol keys read naturally via
-`alist-get`, and mapping both JSON `null` and `false` to `nil` means an absent
-`Contents` key, a `null`, and an empty array behave identically at every call
-site. Every optional field in this response (`Contents`, `CommonPrefixes`,
-`NextToken` — all of which are *absent*, not empty, when they do not apply;
-see §11.3.1) has "false", "null" and "missing" as the same business meaning, so
-collapsing them removes guard clauses rather than hiding information. Payloads are bounded by
-`--max-items` (§5), so alists cost nothing against hash tables at ~6 keys.
+Rationale for the parse options: alists with symbol keys read naturally via `alist-get`, and mapping both JSON `null` and `false` to `nil` means an absent `Contents` key, a `null`, and an empty array behave identically at every call site. Every optional field in this response (`Contents`, `CommonPrefixes`, `NextContinuationToken` — all of which are *absent*, not empty, when they do not apply; see §11.3.1) has "false", "null" and "missing" as the same business meaning, so collapsing them removes guard clauses rather than hiding information. Payloads are bounded by `MaxKeys` (§5), so alists cost nothing against hash tables at ~6 keys.
 
-A parse failure is itself an error and must be reported through `on-error` with
-a synthetic exit code, not signalled from the sentinel — a signal thrown inside
-a process sentinel is swallowed by Emacs and produces a silent hang.
+A parse failure is itself an error and must be reported through `on-error`, as `s3-manager-json-error`, not signalled from the sentinel — a signal thrown inside a process sentinel is swallowed by Emacs and produces a silent hang.
 
 ### 4.5 TRAMP safety and `default-directory`
 
@@ -345,10 +311,7 @@ than TRAMP redirection — both verified:
 | a remote path (`/ssh:host:/tmp/`) | no error; the subprocess silently runs in `$HOME` |
 | a deleted directory | signals `(file-missing "Setting current directory" …)` |
 
-The first matters because `aws s3 cp` destinations are often relative — a
-download would land somewhere the user did not expect. The second turns a
-routine listing into a crash whenever the user's current buffer visits a
-directory that has since been removed.
+The first matters because a relative path given to the CLI would resolve somewhere the user did not expect. The second turns a routine listing into a crash whenever the user's current buffer visits a directory that has since been removed.
 
 ```elisp
 (defun s3-manager--safe-directory ()
@@ -377,51 +340,30 @@ Each S3 buffer carries a monotonically increasing generation counter:
 (defvar-local s3-manager--process nil)
 ```
 
-`s3-manager--start-request` performs, in this order:
+Starting a listing (`s3-manager--reload`) calls `s3-manager--cancel`, which:
 
-1. If `s3-manager--process` is live: `(set-process-sentinel proc #'ignore)` then
-   `(delete-process proc)`. Detaching the sentinel *first* is essential —
-   otherwise killing the process invokes the error path and pops up an error
-   buffer for a request the user deliberately abandoned. (Verified: with the
-   sentinel replaced, `delete-process` fires no callback; without, it fires with
-   event `"killed"`.)
-2. `(cl-incf s3-manager--generation)`.
-3. Start the new process, capturing `buffer` and the current `generation` in the
-   callback closure.
-4. Store the process in `s3-manager--process`.
+1. Increments `s3-manager--generation`, whether or not there is a process to kill.
+2. If a process is recorded in `s3-manager--process`, replaces the sentinels and filters of it and of its stderr pipe with `#'ignore`, *then* deletes it. Detaching first is essential — otherwise killing the process invokes the error path and pops up an error buffer for a request the user deliberately abandoned. (Verified: with the sentinel replaced, `delete-process` fires no callback; without, it fires with event `"killed"`.) There is no `process-live-p` test on the detaching: dispatch waits for the stderr pipe too, so a process can have exited and still be pending.
 
-Every callback begins with the same guard, and does nothing if it fails:
+The new request is then made with `:generation s3-manager--generation` and `:register t`, which stores its process. The transport applies one guard before any success or failure callback (`s3-manager--current-p`):
 
 ```elisp
 (and (buffer-live-p buf)
-     (= gen (buffer-local-value 's3-manager--generation buf)))
+     (or (null gen)                      ; the caller opted out
+         (eql gen (buffer-local-value 's3-manager--generation buf))))
 ```
 
-The generation counter is not redundant with process-killing. Between the
-completion of page *N* and the launch of page *N+1* (§5.3), there is a moment
-with **no live process to kill** — `s3-manager--process` is `nil`. Only the
-generation check inside the page-*N* callback stops it from scheduling a
-continuation for a prefix the user has already navigated away from. Sentinel
-detachment is the optimization; the counter is the correctness mechanism.
+The generation counter is not redundant with process-killing. Between the completion of page *N* and the launch of page *N+1* (§5.3), there is a moment with **no live process to kill**. Only the generation check stops the page-*N* callback from scheduling a continuation for a prefix the user has already navigated away from. Sentinel detachment is the optimization; the counter is the correctness mechanism.
 
 #### 4.6.1 Transfers are deliberately *not* cancellable this way
 
-`s3-manager--process` and `s3-manager--start-request` govern **listings only**.
-A `s3 cp` download registers no entry there and is never cancelled by
-navigation: aborting a 4 GB download because the user pressed `^` would be
-indefensible. This asymmetry is intentional and must be commented in the source.
+`:register` and `s3-manager--cancel` govern **listings only**. A `s3 cp` download registers no entry there and is never cancelled by navigation: aborting a 4 GB download because the user pressed `^` would be indefensible. This asymmetry is intentional and must be commented in the source.
 
-A transfer captures its origin buffer for progress reporting but **passes no
-generation**. An earlier draft of this section had the generation guard stop
-progress once the buffer moved on; that is wrong. The mode-line indicator
-describes the *transfer*, not the listing, and a download that keeps running
-while the user browses elsewhere in the same bucket should keep reporting —
-otherwise the feedback disappears for the entire remainder of a long transfer.
-Killing the buffer is different. A buffer-local `kill-buffer-query-functions` entry asks `yes-or-no-p` when `s3-manager--operations` is not empty: yes cancels them all as `C-c C-k` does and kills the buffer, no keeps it. Without the question a batch would stop half way with nothing said.
+A transfer captures its origin buffer for progress reporting but **passes no generation**: the mode-line indicator describes the *transfer*, not the listing, and a download that keeps running while the user browses elsewhere in the same bucket keeps reporting. Killing the buffer is different. A buffer-local `kill-buffer-query-functions` entry asks `yes-or-no-p` when `s3-manager--operations` is not empty: yes cancels them all as `C-c C-k` does and kills the buffer, no keeps it. Without the question a batch would stop half way with nothing said.
 
 `C-c C-k` (`s3-manager-cancel`) cancels them without killing anything. `s3-manager--interrupt` sends SIGINT, which lets the CLI abort multipart uploads and remove partial files where SIGKILL would not, and deletes the process and its stderr pipe if either is still alive after 5 seconds. No continuation runs, so a batch stops. When the last one has ended, the profile's cache is purged and then every live listing of that profile is re-read, since a cancelled copy or move changed its destination too; this happens even if the buffer cancelled from is gone. What was already done stays done.
 
-A cancel also drops the marks on what it may have removed: the keys a batch delete had deleted or had in flight (chunks not yet sent keep their flags, so `x` can finish), the key of a single-object `D`, and the source of a running move. A batch item that never started keeps its mark.
+A cancel also drops the marks on what it may have removed: the keys a batch delete had deleted or had in flight (chunks not yet sent keep their flags, so `x` can finish), the key of a single-object `D`, everything beneath the prefix of a recursive `D`, and the source of a running move. A batch item that never started keeps its mark.
 
 Running operations are **listed**, not flagged, so that one finishing does
 not clear an indicator another still needs.
@@ -434,37 +376,6 @@ and anything unrecognised is truncated.
 `(add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)` in the mode body kills
 any in-flight *listing* when the buffer dies — without it, `:noquery t` means an
 orphaned `aws` will not even prompt at Emacs exit. Listings are not operations and are never asked about.
-
-### 4.6 Cancellation and stale responses
-
-A user pressing `RET RET RET` through three directories starts three listings.
-Without discipline, the first response to arrive wins and renders the wrong
-prefix.
-
-Each S3 buffer carries a monotonically increasing generation counter:
-
-```elisp
-(defvar-local s3-manager--generation 0)
-(defvar-local s3-manager--process nil)
-```
-
-`s3-manager--start-request` performs, in this order:
-
-1. If `s3-manager--process` is live: `(set-process-sentinel proc #'ignore)` then
-   `(delete-process proc)`. Detaching the sentinel *first* is essential —
-   otherwise killing the process invokes the error path and pops up an error
-   buffer for a request the user deliberately abandoned.
-2. `(cl-incf s3-manager--generation)`.
-3. Start the new process, capturing `buffer` and the current `generation` in the
-   callback closure.
-4. Store the process in `s3-manager--process`.
-
-Every callback begins with the same guard, and does nothing if it fails:
-
-```elisp
-(and (buffer-live-p buf)
-     (= gen (buffer-local-value 's3-manager--generation buf)))
-```
 
 ---
 
@@ -486,7 +397,9 @@ them.
 Treating pagination as someone else's problem is the single most expensive
 decision available here.
 
-### 5.2 The mechanism (verified)
+### 5.2 The CLI's own paging flags (measured, not used)
+
+The package passes none of these three flags; §5.3 says why.
 
 `aws s3api list-objects-v2 --help` documents:
 
@@ -514,8 +427,7 @@ Note the key is `NextToken` — the CLI's own synthesized cursor. It is **not**
   :type 'integer :group 's3-manager)
 ```
 
-**[CORRECTED — supersedes the `--max-items` design below]** Listings use the
-raw S3 API, not the CLI's own paging:
+Listings use the raw S3 API, not the CLI's own paging:
 
 ```
 --cli-input-json '{…,"MaxKeys":N,"ContinuationToken":TOKEN}' --no-paginate
@@ -545,28 +457,16 @@ listing. Measured against a prefix holding three objects and one sub-prefix:
 Following the `--max-items 3` token returned nothing further: `videos/` was
 lost permanently. The raw form returned all four entries across two pages.
 
-This reverses an earlier version of this section, which had the two flags kept
-equal to avoid a *quadratic* resume. That reasoning was correct as far as it
-went — a page-boundary cut does yield a clean server-side cursor — but it
-addressed cost, not correctness, and missed that the aggregation discards
-prefixes outright. Losing directories is far worse than re-fetching.
-
-**`--max-keys` and `--continuation-token` are undocumented** — absent from both
-the synopsis and the options list — and work through the CLI's "a manual
-pagination argument forces `--no-paginate`" path. That is a real maintenance
-risk, accepted deliberately: they map one-to-one onto the stable `MaxKeys` and
-`ContinuationToken` REST parameters, and the documented alternative is wrong.
-They are mutually exclusive with `--max-items` (hard error, exit 252).
+**What was measured is the `--max-keys` and `--continuation-token` options**, which are undocumented — absent from both the synopsis and the options list. The package does not pass them as options: it sets `MaxKeys` and `ContinuationToken` in `--cli-input-json` (§11.1) beside `--no-paginate`, and both are the stable REST parameter names. The options are mutually exclusive with `--max-items` (hard error, exit 252).
 
 Because `--no-paginate` returns the raw response, `IsTruncated`, `KeyCount`,
 `Name` and `MaxKeys` **are** present — unlike in the aggregated mode described
 in §11.3.1.
 
-The first page renders immediately. If the response contains
-`NextToken`, the buffer stores it and the footer shows:
+The first page renders immediately. If the response contains `NextContinuationToken`, the buffer stores it and the header line says so (§8.4):
 
 ```
-  [ 1000 shown — press + to load more ]
+ prud  first 1000 by name, + for more   s3://media/videos/
 ```
 
 `+` (`s3-manager-load-more`) issues the same request with `--continuation-token` and **appends** to `s3-manager--entries`, preserving point. A numeric prefix fetches that many pages (below 1 means one), one request after another, and renders once, since each render costs time proportional to the rows shown.
@@ -579,8 +479,8 @@ invocations that stream internally and never materialize a listing in Emacs.
 ### 5.4 Cache
 
 ```elisp
-(defvar s3-manager--listing-cache (make-hash-table :test #'equal)
-  "Maps (PROFILE BUCKET PREFIX) to a `s3-manager-page'.")
+(defvar s3-manager--cache (make-hash-table :test #'equal)
+  "Maps (PROFILE ENDPOINT BUCKET PREFIX) to a `s3-manager-page'.")
 ```
 
 Global rather than buffer-local, so that navigating down and back up with `^`
@@ -590,32 +490,21 @@ Invalidation is **explicit only — no TTL**:
 
 | Event | Invalidates |
 |---|---|
-| `g` (`s3-manager-refresh`) | the current `(profile bucket prefix)` key |
+| `g r` (`s3-manager-refresh`) | the current listing's key; with `C-u`, every cached prefix of the bucket |
+| upload, copy, move or folder creation | every parent of each written key (both ends of a move); for a recursive one, the subtree too |
+| cancelling operations | every key for the profile |
+| `M-x s3-manager-clear-cache` | everything |
 | single or batch delete | the prefix the deleted keys lived in, and every parent of it |
 | recursive delete of `P` | every key whose prefix is `P` or starts with `P`, and every parent of `P` |
-| `s3-manager-switch-profile` | every key for the old profile |
+| `s3-manager-switch-profile` to another profile | every key for the old profile |
 
-A TTL would mean the UI silently disagrees with itself depending on wall-clock
-time. Explicit `g` is the Emacs convention (`dired`, `magit`, `package-menu`)
-and is what users expect.
+A TTL would mean the UI silently disagrees with itself depending on wall-clock time. Explicit refresh is the Emacs convention (`dired`, `magit`, `package-menu`) and is what users expect.
 
 A write re-reads whatever it invalidates and is on screen. Profile, bucket and keys are recorded when the write is confirmed, never read from the buffer when the call lands. `s3-manager--cache-purge` takes `(PROFILE BUCKET &optional PREFIX)` and derives the endpoint itself.
 
-Cached pages store the accumulated entries (for the bucket list, the `Buckets` of the response), the `NextToken` and the number of pages, so returning to a partially-loaded prefix resumes rather than restarts. Rendered rows are not cached: they are rebuilt on install.
+Cached pages store the accumulated entries (for the bucket list, the `Buckets` of the response), the continuation token and the number of pages, so returning to a partially-loaded prefix resumes rather than restarts. Rendered rows are not cached: they are rebuilt on install.
 
-**Implementation note.** Recursive invalidation must collect keys first and
-delete afterwards — `remhash` during `maphash` is not documented as safe:
-
-```elisp
-(let (doomed)
-  (maphash (lambda (k _v)
-             (when (and (equal (nth 0 k) profile)
-                        (equal (nth 1 k) bucket)
-                        (string-prefix-p prefix (nth 2 k)))
-               (push k doomed)))
-           s3-manager--listing-cache)
-  (mapc (lambda (k) (remhash k s3-manager--listing-cache)) doomed))
-```
+**Implementation note.** Recursive invalidation (`s3-manager--cache-drop`) collects the doomed keys first and removes them afterwards — `remhash` during `maphash` is not documented as safe.
 
 The cache key must include the **resolved endpoint**, not just the profile: the
 same bucket name on MinIO and on AWS is two different buckets, and conflating
@@ -647,7 +536,8 @@ breaks point restoration across revert."
   last-modified   ; ISO-8601 string, or nil for a directory
   storage-class)  ; string, or nil
 
-(cl-defstruct (s3-manager-page (:copier nil))
+(cl-defstruct (s3-manager-page (:constructor s3-manager-page--create)
+                               (:copier nil))
   entries         ; list of s3-manager-entry, nil for the bucket list
   buckets         ; `Buckets' of a list-buckets response, else nil
   next-token      ; string or nil
@@ -688,16 +578,14 @@ column, matching Dired.
 aws configure list-profiles
 ```
 
-Newline-separated profile names on stdout, exit 0. (Verified.) The result is
-cached in `s3-manager--profiles` for the session; `s3-manager-switch-profile`
-with a prefix argument re-reads it.
+Newline-separated profile names on stdout, exit 0. (Verified.) The result is cached in `s3-manager--profiles` for the session; `s3-manager` or `s3-manager-switch-profile` with a prefix argument re-reads it.
 
 Discovery, like the version probe, runs in an internal buffer (` *s3-manager-probe*`), so killing the buffer it was started from cannot drop the answer. It announces itself with `S3: reading AWS profiles...`. A probe that fails to start leaves nothing waiting, and `s3-manager-forget-profiles` clears the waiting callbacks as a way out. One failing callback does not stop the others.
 
-If the command exits non-zero, or returns nothing, report:
+A non-zero exit is reported like any other failure (§12). Empty output is answered with a message:
 
 ```
-S3 Manager: no AWS profiles found. Run `aws configure' first.
+S3: no AWS profiles found.  Run `aws configure' to create one
 ```
 
 ### 7.2 Selection
@@ -807,13 +695,7 @@ The current prefix lives in the header line, not the buffer name. This bounds
 buffer count by buckets visited rather than prefixes visited, still permits
 several concurrent sessions, and keeps `^` under explicit control.
 
-**Navigation displays in the selected window** -- `pop-to-buffer-same-window`,
-never `pop-to-buffer`. [CORRECTED] The first implementation used
-`pop-to-buffer`, which splits a single-window frame: entering a bucket left
-the bucket list on screen beside it, and `RET` on an object opened the copy in
-a second window. Dired does neither. Since `RET` is one key for descending and
-for viewing, both must display the same way, so the view buffer follows the
-same rule.
+**Navigation displays in the selected window** -- `pop-to-buffer-same-window`, never `pop-to-buffer`, which splits a single-window frame where Dired would not. `RET` is one key for descending and for viewing, so the view buffer follows the same rule.
 
 ### 8.2 Buffer-local state
 
@@ -824,21 +706,23 @@ same rule.
 (defvar-local s3-manager--entries   nil)  ; list of s3-manager-entry
 (defvar-local s3-manager--next-token nil) ; string or nil
 (defvar-local s3-manager--marks     nil)  ; hash-table, key string -> t
-(defvar-local s3-manager--history   nil)  ; list of (PREFIX . KEY-AT-POINT)
-(defvar-local s3-manager--status    'ready) ; `loading' | `ready' | `error'
+(defvar-local s3-manager--pages     1)    ; pages loaded
+(defvar-local s3-manager--rows-stale nil) ; rows belong to a prefix already left
+(defvar-local s3-manager--history   nil)  ; list of (PREFIX . ENTRY)
+(defvar-local s3-manager--restore-target nil) ; entry to put point on
+(defvar-local s3-manager--restore-key nil)    ; or its S3 key
+(defvar-local s3-manager--status    nil)  ; nil | `loading' | `error'
 (defvar-local s3-manager--generation 0)
 (defvar-local s3-manager--process   nil)
 (defvar-local s3-manager--transfer-status nil) ; latest progress line
+(defvar-local s3-manager--transfer-reporter nil) ; process that reported it
 (defvar-local s3-manager--operations nil)       ; live processes, newest first
 (defvar-local s3-manager--batch-progress nil)   ; (DONE . TOTAL) or nil
 ```
 
 ### 8.3 History and `^`
 
-Descending into a directory pushes `(current-prefix . key-of-entry-at-point)`
-onto `s3-manager--history`. `^` pops it, restores the prefix, and moves point to
-the entry whose key matches the recorded one — restoring by **key rather than by
-line number**, so it still lands correctly if the listing changed underneath.
+Descending into a directory pushes `(current-prefix . entry-at-point)` onto `s3-manager--history`. `^` pops it, restores the prefix, and puts point on the row whose entry is `equal` to the recorded one — **not by line number**, so it still lands correctly if the listing changed underneath. With no matching history, it synthesizes the directory entry for the prefix being left.
 
 At the bucket root, `^` returns to the bucket-list buffer.
 
@@ -864,7 +748,7 @@ the entries are stale, so a count of them would be.
 The two kinds are counted apart because `x` acts on one of those numbers and
 on no part of the other; one combined figure would correspond to no command.
 
-Running operations are shown in the mode line, not here: ` [TEXT]` for one, ` [N: TEXT]` for several, ` [DONE/TOTAL: TEXT]` during a batch. TEXT is the latest transfer status, or the newest operation's label ("deleting", "checking" …) when there is none.
+The request state (` [loading]`, ` [error]`) and running operations are shown in the mode line: ` [TEXT]` for one, ` [N: TEXT]` for several, ` [DONE/TOTAL: TEXT]` during a batch. TEXT is the latest transfer status, or the newest operation's label ("deleting", "checking" …) when there is none.
 
 ---
 
@@ -872,17 +756,25 @@ Running operations are shown in the mode line, not here: ` [TEXT]` for one, ` [N
 
 ```elisp
 (define-derived-mode s3-manager-mode tabulated-list-mode "S3"
-  "Major mode for browsing S3 objects."
-  (setq tabulated-list-format
-        [("Name"     48 t)
-         ("Size"     10 s3-manager--sort-by-size :right-align t)
-         ("Modified (UTC)" 20 t)])
+  "Major mode for browsing S3 buckets and objects."
   (setq tabulated-list-padding 2)          ; mark column, as in package-menu
+  (setq s3-manager--marks (make-hash-table :test #'equal))
+  (setq-local tabulated-list-printer #'s3-manager--print-row)     ; §9.3
+  (setq-local tabulated-list-use-header-line nil)                 ; §9.3.3
   (setq-local revert-buffer-function #'s3-manager--revert)
   (setq-local mode-line-process '(:eval (s3-manager--mode-line-status)))  ; §8.4
   (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)
   (add-hook 'kill-buffer-query-functions #'s3-manager--confirm-kill nil t)  ; §4.6.1
-  (tabulated-list-init-header))
+  (add-hook 'eldoc-documentation-functions #'s3-manager--eldoc-uri nil t))
+```
+
+The column layout is installed by each buffer kind's setup function (§9.3.4). The object browser's is:
+
+```elisp
+(defconst s3-manager--object-list-format
+  [("Size" 10 s3-manager--sort-by-size :right-align t)
+   ("Modified (UTC)" 20 s3-manager--sort-by-time)
+   ("Name" 44 s3-manager--sort-by-name)])
 ```
 
 The sort key is not set here: each buffer kind defaults its own, on first
@@ -938,24 +830,17 @@ timestamp to the second -- date alone cannot distinguish same-day objects.
 
 ### 9.2 Entry IDs
 
-The `ID` of each `tabulated-list-entries` element is **the `s3-manager-entry`
-struct itself**. This makes `s3-manager--entry-at-point` a one-liner over
-`tabulated-list-get-id` with no key-to-struct lookup table, and lets sorters
-compare typed fields rather than reparse formatted strings:
+The `ID` of each `tabulated-list-entries` element is **the `s3-manager-entry` struct itself**. This makes `s3-manager--entry-at-point` a thin wrapper over `tabulated-list-get-id` with no key-to-struct lookup table, and lets sorters compare typed fields rather than reparse formatted strings:
 
 ```elisp
 (defun s3-manager--sort-by-size (a b)
-  "Sort entries A and B by size; directories sort first."
-  (let ((sa (s3-manager-entry-size (car a)))
-        (sb (s3-manager-entry-size (car b))))
-    (cond ((and (null sa) (null sb)) nil)
-          ((null sa) t)
-          ((null sb) nil)
-          (t (< sa sb)))))
+  "Order rows A and B by size, directories first."
+  (s3-manager--sort-by a b
+                       (lambda (entry) (or (s3-manager-entry-size entry) -1))
+                       #'<))
 ```
 
-A sorter is *required* for Size: the displayed value is a human-readable string
-(`1.2 KB`, `1.8 GB`) and the default lexicographic sort on it is meaningless.
+A sorter is *required* for Size: the displayed value is a human-readable string (`1.2 KiB`, `1.8 GiB`) and the default lexicographic sort on it is meaningless.
 
 ### 9.3 Marks
 
@@ -974,24 +859,18 @@ Three readers, and the difference between them is the whole design:
 
 | Reader | Character | Fallback to point |
 |---|---|---|
-| `s3-manager--marked-keys` | `D` | **no** |
+| `x` (`s3-manager-execute`) | `D` | **no** |
 | `s3-manager--marked-entries` | `*` | yes, as `dired-get-marked-files` does |
 | `s3-manager--mark-summary` | both, counted apart | — |
 
-Each asks for its character *by name*, so neither can drift into the other by
-a flag being tested the wrong way round. `--marked-keys` returns keys because
-deletion needs nothing else; `--marked-entries` returns entries because copy
-and download need `display-name` and `size`.
+Each asks for its character *by name*, so neither can drift into the other by a flag being tested the wrong way round. All return or count entries, not keys, since the prompts and transfers need `display-name` and `size`.
 
 **All three go through `s3-manager--entries-marked`, which filters on
 `(eq type 'object)`** rather than trusting that a directory was never marked. A zero-byte object whose key ends in `/` appears
 in `Contents` as well as in `CommonPrefixes`, so the table can hold one even
 though `s3-manager--markable-entry-at-point` refuses to put it there.
 
-That filter is what makes every batch path cheap: **a batch never sees a
-prefix**, so `--recursive`, the typed `yes`, `unbounded` sizing and the
-recursive cache purge all stay on the at-point path, untouched. Each command
-is `if (cdr entries) → batch, else → the single-entry code unchanged`.
+That filter is what makes every batch path cheap: **a batch never sees a prefix**, so `--recursive`, the typed `yes`, `unbounded` sizing and the recursive cache purge all stay on the at-point path, untouched. Each transfer command is `if (cdr entries) → batch, else → the single-entry code unchanged`.
 
 Two constraints, both verified:
 
@@ -1087,25 +966,17 @@ A test must assert on the **first buffer line**, not only on
 
 ### 9.3.4 One mode, two column layouts
 
-§9's format is the object browser's. The same mode also serves the bucket list
-(§8.1), whose columns differ. `tabulated-list-format` is buffer-local, so each
-setup function installs its own layout and calls `tabulated-list-init-header`
-itself; the mode body must **not** set the format. Doing it this way from the
-start means the object browser adds its layout without touching the mode body.
+The same mode serves the object browser and the bucket list (§8.1), whose columns differ. `tabulated-list-format` is buffer-local, so each setup function installs its own layout and calls `tabulated-list-init-header` itself; the mode body must **not** set the format. Doing it this way from the start means the object browser adds its layout without touching the mode body.
 
 ### 9.4 Loading state
 
-Starting a listing sets `s3-manager--status` to `loading` and updates the header
-line to show `Loading…`; the previous contents remain visible and readable until
-the new data arrives, rather than blanking the buffer. On arrival, point is placed as §8.3 describes.
+Starting a listing sets `s3-manager--status` to `loading` and updates the header line to show `loading…`; the previous contents remain visible and readable until the new data arrives, rather than blanking the buffer. On arrival, point is placed as §8.3 describes.
 
 When the prefix changes, the old rows stay readable but cannot be acted on: entries and continuation token are dropped at once, and `s3-manager--entry-at-point` refuses while `s3-manager--rows-stale` is set. If the listing fails, those rows are blanked. A failed refresh of the same prefix keeps its rows.
 
 ### 9.5 Transfer progress
 
-**[CORRECTED] `aws s3 cp` writes progress to STDOUT, not stderr.** An earlier
-draft of this spec put the progress filter on stderr; that would have captured
-nothing. The measured stream split for the `s3` transfer commands is:
+**`aws s3 cp` writes progress to STDOUT, not stderr.** The measured stream split for the `s3` transfer commands is:
 
 | Command | Outcome | stdout | stderr |
 |---|---|---|---|
@@ -1152,11 +1023,7 @@ subprocess emitting `"Completed 1\rCompleted 2\r"`:
 | `undecided` | **CR = 0** — every carriage return destroyed |
 | `utf-8-unix` | CR = 2 — correct |
 
-`nil` inherits `default-process-coding-system`, which is `undecided`-based and
-therefore environment-dependent — it happened to preserve CRs in one batch-mode
-run here and must not be relied on. **Set `:coding 'utf-8-unix` explicitly on
-the `make-pipe-process` carrying stderr** (§4.3). Setting it on the main process
-does not cover the pipe.
+`nil` inherits `default-process-coding-system`, which is `undecided`-based and therefore environment-dependent — it happened to preserve CRs in one batch-mode run here and must not be relied on. **Set `utf-8-unix` explicitly on both processes**: `make-process`, whose stdout carries the progress, and the stderr pipe of §4.3, which does not inherit it.
 
 Consequence of getting this wrong: the filter finds no carriage returns, treats
 the entire transfer as one unterminated line, and a 2 GB download accumulates
@@ -1191,18 +1058,13 @@ and preserved CRs *look* stripped.
 |-----|---------|--------|
 | `RET` | `s3-manager-open` | directory → descend; object → **view** (§11.7) |
 | `^` | `s3-manager-up` | parent prefix, or back to bucket list |
-| `g r` | `s3-manager-refresh` | invalidate cache for this prefix and re-list |
+| `g r` | `s3-manager-refresh` | invalidate cache for this prefix and re-list; with `C-u`, for the whole bucket |
 | `g g` | `s3-manager-beginning-of-listing` | first row, skipping the column header |
 | `+` | `s3-manager-load-more` | fetch the next page, or N pages with a numeric prefix |
 | `M-+` | `s3-manager-create-directory` | create a folder under the current prefix |
 | `C` | `s3-manager-copy` | copy to the other window: Dired, or nothing there, → download; an S3 listing → server-side (§11.10) |
 | `c` | `s3-manager-copy-to` | copy to a prompted S3 location (§11.10) |
 | `r` / `R` | `s3-manager-rename` | rename, or move elsewhere in S3 (§11.10); `R` as in Dired |
-
-`C`, `c`, `r` and the downloads read `s3-manager--marked-entries`: the marked
-objects, or the entry at point when nothing is marked. `x` reads the flags and
-only the flags. See §9.3.1 for why those are not the same set.
-
 | `P` | `s3-manager-upload` | upload a local file, or a directory recursively (§11.8) |
 | `m` | `s3-manager-mark` | mark for `C`/`c`/`r` and the downloads, move down |
 | `d` | `s3-manager-mark-delete` | flag for deletion, move down |
@@ -1215,6 +1077,8 @@ only the flags. See §9.3.1 for why those are not the same set.
 | `C-c C-k` | `s3-manager-cancel` | cancel the operations running from this buffer (§4.6.1) |
 | `S` | `tabulated-list-sort` | sort by the column at point |
 | `q` | `quit-window` | |
+
+`C`, `c`, `r` and the downloads read `s3-manager--marked-entries`: the marked objects, or the entry at point when nothing is marked. `x` reads the flags and only the flags. See §9.3.1 for why those are not the same set.
 
 Unbound, `M-x` only: `s3-manager-upload-dry-run`,
 `s3-manager-copy-dry-run`, `s3-manager-delete-recursive-dry-run`,
@@ -1232,7 +1096,7 @@ included — the surface §17 says a 1.0 would freeze.
 starts a multi-gigabyte download is a footgun, and spending the most valuable
 key on the map to duplicate `C` would waste it.
 
-The `S3` menu (`easy-menu-define`) offers these and the unbound commands, except the two Dired ones; cancel is greyed out when nothing is running.
+The `S3` menu (`easy-menu-define`) offers these, bar `n` and `p`, and the unbound commands, except the two Dired ones and `s3-manager-view`; cancel is greyed out when nothing is running.
 
 **Evil.** Evil's state maps outrank a major-mode map, so Evil is given an overriding map. It holds only the package's own bindings plus `q` and `S`, rebuilt from `s3-manager-mode-map` so that a user's additions are included; the keys inherited from `tabulated-list-mode` and `special-mode` (`h`, `0`, `?`, `n`, `p`, `SPC` and so on) stay Evil's. It is stored under `[override-state]` behind a `menu-item` filter, so `describe-mode` and `where-is` do not list it a second time.
 
@@ -1264,12 +1128,7 @@ window it prompts for a path, exactly as a dedicated key would; with Dired
 there it uses that directory; with a second S3 listing it copies server-side
 (§11.9, §11.10).
 
-**`s3-manager-get` and `s3-manager-get-recursive` are therefore unbound.** They
-had `G` and `R` through 0.3.0, and `C` reaches both, so a key each bought only
-one thing: forcing a download *past* a visible S3 listing. That is rare enough
-for `M-x`, and keeping `G` cost Evil users end-of-buffer, which they press far
-more often than they force a download. The commands stay; only the bindings
-went.
+**`s3-manager-get` and `s3-manager-get-recursive` are therefore unbound.** They had `G` and `R` through 0.3.0, and `C` reaches both, so a key each bought only one thing: forcing a download *past* a visible S3 listing. That is rare enough for `M-x`, and keeping `G` cost Evil users end-of-buffer, which they press far more often than they force a download. The commands stay; only the bindings went, and `R` has since been given to rename.
 
 ---
 
@@ -1305,7 +1164,7 @@ Every `s3api` parameter goes in one `--cli-input-json` argument, in the API's ow
 ### 11.2 List buckets
 
 ```
-aws --profile P [--endpoint-url U] --no-cli-pager \
+aws --profile P [--endpoint-url U] --no-cli-pager --no-cli-auto-prompt \
     s3api list-buckets --output json
 ```
 
@@ -1315,7 +1174,7 @@ object is ignored.
 ### 11.3 List objects
 
 ```
-aws --profile P [--endpoint-url U] --no-cli-pager \
+aws --profile P [--endpoint-url U] --no-cli-pager --no-cli-auto-prompt \
     s3api list-objects-v2 \
     --cli-input-json '{"Bucket":"BUCKET","Prefix":"PREFIX","Delimiter":"/","MaxKeys":1000,"ContinuationToken":"TOKEN"}' \
     --no-paginate \
@@ -1330,46 +1189,27 @@ itself. Passing it explicitly disables that decoding and returns
 percent-encoded keys, silently corrupting every key containing a space, a `+`,
 or non-ASCII.
 
-#### 11.3.1 What the paginated response actually contains
+#### 11.3.1 What the response contains
 
-**[CORRECTED]** Auto-pagination does not return the raw S3 response. Botocore
-aggregates `Contents` and `CommonPrefixes` and **discards every other field**
-except `Prefix` and `RequestCharged`. The top-level keys are:
+Listings pass `--no-paginate`, so the response is the raw one. Consumed keys: `Contents[].Key`, `.Size`, `.LastModified`, `.StorageClass`; `CommonPrefixes[].Prefix`; `NextContinuationToken`.
 
-```
-Contents          (absent when nothing matches)
-CommonPrefixes    (absent when there are no sub-prefixes)
-Prefix            (echoes the request prefix; "" at root)
-RequestCharged    (usually null)
-NextToken         (present only when --max-items truncated the result)
-```
-
-**Do not reference `KeyCount`, `IsTruncated`, `Name`, `MaxKeys`, `Delimiter`, or
-`NextContinuationToken` — none of them exist in this mode.** They appear only
-under `--no-paginate`, which this package never uses. An earlier draft of this
-spec listed `KeyCount` and `IsTruncated` as consumed keys; that was wrong.
+Without `--no-paginate`, botocore aggregates `Contents` and `CommonPrefixes` and keeps only `Prefix`, `RequestCharged` and, when `--max-items` truncated, `NextToken`. Only the folder-marker listing (§11.10) runs that way, and reads it through `--query`.
 
 `Contents` and `CommonPrefixes` are **absent, not empty arrays**, when nothing
 matches. Because §4.4 maps missing keys to `nil`, `(alist-get 'Contents r)`
 already yields `nil` for all three of "absent", "null", and "empty" — but no
 code may assume the key exists.
 
-Consumed keys: `Contents[].Key`, `.Size`, `.LastModified`, `.StorageClass`;
-`CommonPrefixes[].Prefix`; `NextToken`.
-
 Two field-level details:
 
-- `LastModified` is ISO-8601 with a **numeric `+00:00` offset, not a `Z`
-  suffix**. `parse-iso8601-time-string` handles it; a hand-rolled `Z` matcher
-  does not.
-- `ETag`, if ever used, arrives with **literal embedded double quotes** in the
-  string.
+- `LastModified` is ISO-8601 with a **numeric `+00:00` offset, not a `Z` suffix**. The package does not parse it: `s3-manager--format-datetime` cuts the date and time out of the string, so what shows is in the offset S3 reported.
+- `ETag`, if ever used, arrives with **literal embedded double quotes** in the string.
 
 ### 11.4 Get object
 
 ```
 aws --profile P [--endpoint-url U] \
-    s3 cp s3://BUCKET/KEY /local/path
+    s3 cp s3://BUCKET/KEY /local/path --progress-frequency 1
 ```
 
 **Rejected alternative: `s3api get-object`,** for API consistency with the
@@ -1386,10 +1226,7 @@ download has no `s3api` equivalent worth writing, so `s3` is already in use.
 
 **Rule: `s3api` for metadata, `s3` for bytes.**
 
-Destination is prompted with `read-file-name`, defaulting to
-the display name's safe leaf inside `s3-manager-download-directory`. Existing files
-prompt for confirmation before being overwritten — `s3 cp` will not ask.
-Recursive download asks too (§11.5).
+Destination is prompted with `read-file-name`, defaulting to the display name's safe leaf inside the other window's Dired directory (§11.9), else `s3-manager-download-directory`. Answering with a directory means into it. Existing files prompt for confirmation before being overwritten — `s3 cp` will not ask. Recursive download asks too (§11.5).
 
 **One object and several take different prompts, and that is deliberate.** One
 is asked for with `read-file-name`, so it can be renamed on the way down.
@@ -1434,12 +1271,7 @@ a transfer that never ran. `s3-manager--read-local-directory` therefore only
 reads; `s3-manager--ensure-local-directory` creates. Both are shared with
 §11.5, which had the same ordering.
 
-The batch carries **no duplicate-leaf guard**, unlike `s3-manager-dired-upload`
-(§11.9). The asymmetry is a fact about the two sides rather than an oversight:
-that guard exists because an upload derives its key from a leaf name, so two
-marked files in different directories collide on one key. These entries come
-from a single listing, where keys are unique and share one prefix, so their
-display names differ by construction.
+Unlike `s3-manager-dired-upload` (§11.9), the batch needs no guard against two entries with the same leaf on a case-sensitive filesystem: the entries come from a single listing, where keys are unique and share one prefix, so their display names differ by construction. The collision check above matters only where the filesystem folds case.
 
 The overwrite check needs no probe — existence is a local question — and it
 asks **only when something would be replaced**. The directory was just typed;
@@ -1457,7 +1289,7 @@ line away is never asked about files Emacs is no longer going to write.
 
 ```
 aws --profile P [--endpoint-url U] \
-    s3 cp s3://BUCKET/PREFIX /local/dir/ --recursive
+    s3 cp s3://BUCKET/PREFIX /local/dir/ --recursive --progress-frequency 1
 ```
 
 Only offered when point is on a directory entry. The destination directory is
@@ -1481,7 +1313,7 @@ neither directory path had it.
 **Single object** (`D` on an object):
 
 ```
-aws --profile P [--endpoint-url U] --no-cli-pager \
+aws --profile P [--endpoint-url U] --no-cli-pager --no-cli-auto-prompt \
     s3api delete-object --cli-input-json '{"Bucket":"BUCKET","Key":"KEY"}' --output json
 ```
 
@@ -1490,7 +1322,7 @@ Confirmation: `y-or-n-p` with the full `s3://bucket/key`.
 **Marked batch** (`x`):
 
 ```
-aws --profile P [--endpoint-url U] --no-cli-pager \
+aws --profile P [--endpoint-url U] --no-cli-pager --no-cli-auto-prompt \
     s3api delete-objects \
     --cli-input-json '{"Bucket":"BUCKET","Delete":{"Objects":[{"Key":"a"},{"Key":"b"}]}}' \
     --output json
@@ -1518,16 +1350,12 @@ aws --profile P [--endpoint-url U] \
     s3 rm s3://BUCKET/PREFIX --recursive --only-show-errors
 ```
 
-`--only-show-errors` is required here, unlike for `s3 cp`. Without it, `s3 rm
---recursive` prints one `delete: s3://…` line to **stdout per object**; on a
-million-key prefix that is a million lines Emacs would accumulate for no reason.
-This invocation is run with stdout unbuffered (no output buffer, no JSON
-parsing) and a line callback used only to count deletions.
+`--only-show-errors` is required here, unlike for `s3 cp`. Without it, `s3 rm --recursive` prints one `delete: s3://…` line to **stdout per object**; on a million-key prefix that is a million lines Emacs would accumulate for no reason. Its output is not parsed (`:parse nil`), and it takes `s3-manager-transfer-timeout` rather than `s3-manager-timeout`.
 
 Confirmation uses `yes-or-no-p` — the full typed word — never `y-or-n-p`:
 
 ```
-Recursively delete ALL objects under s3://media/videos/ ? (yes or no)
+Recursively delete ALL objects under s3://media/videos/? (yes or no)
 ```
 
 This can destroy an unbounded amount of data and must never be reachable
@@ -1535,8 +1363,7 @@ by a single keystroke.  Recursive upload (§11.8) asks the same way, since
 it can overwrite just as many objects. `s3 rm --recursive` is also correct here; enumerating and deleting
 one key at a time would be orders of magnitude slower.
 
-`s3-manager-delete-recursive-dry-run` (no default binding) runs the same command
-with `--dryrun` and shows what would be removed.
+`s3-manager-delete-recursive-dry-run` (no default binding) runs `s3 rm s3://BUCKET/PREFIX --recursive --dryrun` and shows what would be removed.
 
 ### 11.7 View object
 
@@ -1565,9 +1392,7 @@ aws s3 cp … --dryrun                                    (preview; transfers no
 aws s3api head-object --cli-input-json '{"Bucket":"BUCKET","Key":"PREFIX/name"}'  (existence probe)
 ```
 
-`P` uploads into the listing's own prefix under the source's leaf name,
-regardless of where point is. A directory goes recursively after a typed `yes`,
-the same bar as a recursive delete: `Recursively upload everything under DIR to URI, replacing existing objects unchecked?`
+`P` uploads into the listing's own prefix under the source's leaf name, regardless of where point is. A directory goes recursively after a typed `yes`, the same bar as a recursive delete: `Recursively upload everything under DIR to URI (following symlinks), replacing existing objects unchecked?` The parenthesis is there only when `s3-manager-upload-follow-symlinks` is non-nil. A single file first gets the command offer of §11.11 when it is large enough.
 
 **The trailing slash on a recursive destination is load-bearing.** Measured:
 `s3 cp DIR s3://B/PREFIX --recursive` maps `DIR/a.txt` onto `PREFIX/a.txt` and
@@ -1658,9 +1483,7 @@ no second window, no marked file, and no binding in anyone else's keymap, and
 it takes a path the user types. It is the only upload that works on a fresh
 install.
 
-`M-x s3-manager-dired-upload` goes the other way explicitly: the marked files,
-or the file at point when none are marked, into the S3 listing in the other
-window.
+`M-x s3-manager-dired-upload` goes the other way explicitly: the marked files, or the file at point when none are marked, into the S3 listing in the other window. With none visible it takes the only live object listing, or asks which. Two sources with the same leaf name are refused, since they would write one key.
 
 - **One confirmation for the batch**, typed, counting files and directories
   apart and naming the keys that already exist; with a directory it says that
@@ -1700,12 +1523,7 @@ The listing omits `--no-paginate`, so the CLI follows every page, and answers `n
 Server-side: the bytes never reach this machine, which is why this is not
 spelled as a download followed by an upload.
 
-`c` copies and `r` renames or moves. Both offer a destination for editing — for
-`r` the entry's own URI, so changing the last segment renames and changing the
-rest moves. **What the prompt shows is what happens:** the destination is taken
-as typed, never given the source's own name behind the user's back. `C` is the
-exception, because it never prompts; it uses the other window's prefix plus the
-source's name, which is the Dired reading of "copy this there".
+`c` copies and `r` renames or moves. Both offer the entry's own URI for editing, so for `r` changing the last segment renames and changing the rest moves. **What the prompt shows is what happens:** the destination is taken as typed, never given the source's own name behind the user's back. `C` is the exception, because it never prompts; it uses the other window's prefix plus the source's name, which is the Dired reading of "copy this there".
 
 **With several objects marked, what is read is a prefix rather than a key.** N
 objects cannot share one key, so `s3-manager--as-prefix` supplies the trailing
@@ -1803,12 +1621,7 @@ vector for both, so the offered command carries `--profile` and
 step; `*S3 Manager Command*` is what lets the command be read first, since the
 kill ring says nothing about what it holds.
 
-**A batch is N commands, and handing over one of them would be a lie.**
-`s3-manager--show-commands` and `s3-manager--offer-commands` take a list; the
-singulars are wrappers over them. All N go into the kill ring as **one** kill,
-newline-separated — three kills would be yanked back in reverse — and that
-block runs as a sequence when pasted into a shell, which is verified rather
-than assumed.
+**A batch is N commands, and handing over one of them would be a lie.** `s3-manager--show-commands` and `s3-manager--offer-commands` take a list; `s3-manager--offer-command` is the one-command form. All N go into the kill ring as **one** kill, newline-separated — three kills would be yanked back in reverse — and that block runs as a sequence when pasted into a shell, which is verified rather than assumed.
 
 **A batch gates on its total, not on its largest member.** What makes a
 transfer worth leaving Emacs for is how long it runs, and duration adds up. For
@@ -1829,24 +1642,28 @@ string is no longer the command, and saying so beats a plausible wrong one.
 | An object below the threshold | The common case must not grow a prompt. |
 | The Dired batch upload | It drives `s3-manager--upload-start` once per file; asking per file is wrong, and its callback has to fire either way or the remaining files never start. Asking *once* for the batch, on its total, is 0.5.0's answer for every other batch. |
 | Anything, when the option is nil | The switch for someone who never wants the question, recursive included. |
-| Deletes | Fast regardless of size, and the typed `yes` is the point. |
+| Deletes | Fast regardless of size, and each has its own confirmation (§11.6). |
 
-**A size is knowable only for a single object.** Directory entries carry `size`
-nil by design (§8 — entries are `equal`-compared list ids), and a delimited
-listing says nothing about what is beneath a prefix. So the rule is: a byte
-count over the threshold, or `unbounded` for anything recursive.
+**A size is knowable only for a single object.** Directory entries carry `size` nil by design (§6 — entries are `equal`-compared list ids), and a delimited listing says nothing about what is beneath a prefix. So the rule is: a byte count over the threshold, or `unbounded` for anything recursive.
+
+---
+
+### 11.12 Creating a folder
+
+```
+aws s3api head-object --cli-input-json '{"Bucket":"B","Key":"PREFIX/name/"}'   (existence probe)
+aws s3api put-object  --cli-input-json '{"Bucket":"B","Key":"PREFIX/name/"}'
+```
+
+`M-+` (`s3-manager-create-directory`, in `s3-manager-folder.el`) reads a path relative to the listing's prefix and writes one zero-byte object whose key ends in `/`. A nested path such as `photos/2026` needs one marker only: S3 supplies the ancestor prefixes. A trailing slash is optional; a blank name, an absolute path, an empty component and `.` or `..` are refused.
+
+An existing object at that key is left unchanged, and the listings are refreshed. If the existence check itself fails, the error is reported and nothing is written. Profile, bucket and prefix are recorded when the name is read, so navigating away neither cancels the write nor redirects it. Every parent level of the new key is then invalidated and re-read.
 
 ---
 
 ## 12. Error handling
 
-**[CORRECTED] The report is displayed, not merely recorded.** v0.1.0 wrote
-every failure to `*S3 Manager Error*` and never showed it, on the grounds that
-a permission error during a browse should not steal a window. That holds for a
-browse and fails everywhere else: an echo-area summary is overwritten by the
-next `message`, which during a transfer is under a second. `display-buffer`
-unless `s3-manager-display-errors` is nil; the summary always names the buffer;
-`!` opens it on demand.
+**The report is displayed, not merely recorded:** an echo-area summary is overwritten by the next `message`, which during a transfer is under a second away. It is shown with `display-buffer` unless `s3-manager-display-errors` is nil; the summary always names the buffer, and `!` opens it on demand. Every window showing it moves to the newest report.
 
 **Nothing is swallowed.** An audit found four places that discarded an error —
 `:on-error #'ignore` on the version probe, `ignore-errors` around temporary
@@ -1854,38 +1671,26 @@ directory cleanup, an empty `cond` branch for exit 130, and a callback failure
 that was only `message`d. Recording is now separate from reporting, so
 background work the user did not ask for still leaves a trace.
 
-**No failure is reported only as a count.** A batch names each one.
+**Each failed request is reported**, and a batch's closing count points at the report buffer.
 
 ```elisp
 (define-error 's3-manager-error "S3 Manager error")
 ```
 
-Every non-zero exit is routed to one handler, which:
+`s3-manager-cli-error`, `s3-manager-json-error`, `s3-manager-timeout-error` and `s3-manager-partial-error` derive from it. They are never signalled from the transport: a failure reaches `on-error` as `(CONDITION COMMAND EXIT-CODE DETAIL)`, which by default or by way of the caller goes to `s3-manager--report-error`. That:
 
-1. Writes a report to `*S3 Manager Error*` (not displayed automatically unless
-   the failure is unexpected):
+1. Appends a report to `*S3 Manager Error*`:
 
    ```
-   S3 Manager Error
-
-   Command:
-   aws --profile production --no-cli-pager s3api list-buckets --output json
-
-   Exit code: 254
-
-   stderr:
-   An error occurred (AccessDenied) when calling the ListBuckets operation:
-   User: arn:aws:iam::123456789012:user/dev is not authorized to perform:
-   s3:ListAllMyBuckets
+   === 2026-09-02 20:15:12  list-buckets
+   condition : s3-manager-cli-error
+   command   : aws --profile production --no-cli-pager --no-cli-auto-prompt s3api list-buckets --output json
+   exit code : 254 (service returned an error)
+   stderr    :
+     An error occurred (AccessDenied) when calling the ListBuckets operation: ...
    ```
 
-2. Extracts a one-line summary for the echo area by matching stderr against
-   `"An error occurred (\\([A-Za-z]+\\)) when calling the \\([A-Za-z]+\\) operation"`,
-   producing `S3: AccessDenied on ListBuckets (C-h e for detail)`. Falls back to
-   the first non-empty stderr line.
-
-3. Signals `s3-manager-error`, which commands catch to leave the buffer in a
-   consistent state. The package never crashes out of a sentinel.
+2. Extracts a one-line summary for the echo area by matching stderr against `"An error occurred (\\([A-Za-z0-9]+\\)) when calling the \\([A-Za-z0-9]+\\) operation"`, producing `S3: AccessDenied on ListBuckets -- see *S3 Manager Error*`. Falls back to the `fatal error:` line, then to the first non-empty stderr line, then to the exit code.
 
 ### 12.1 Exit codes
 
@@ -1895,8 +1700,8 @@ Every non-zero exit is routed to one handler, which:
 | 1 | **`aws s3` only:** one or more transfers failed | **partial** — report *and* refresh |
 | 2 | **`aws s3` only:** one or more files skipped | **partial** — report *and* refresh |
 | *(signal)* | Killed by a signal | **not an exit code** — see below |
-| 130 | Interrupted (SIGINT) | silent — this is our own cancellation |
-| 252 | Command syntax invalid ✅ *verified* | report as a bug in the package |
+| 130 | Interrupted (SIGINT) | reported as a failure; the package's own cancellations never reach this |
+| 252 | Command syntax invalid ✅ *verified* | glossed as a likely bug in the package, except `s3 mv` refusing a self-move |
 | 253 | Invalid environment or configuration | **documented but never observed** — do not branch on it |
 | 254 | Service returned an error (`AccessDenied`, `NoSuchBucket`, …) | report verbatim |
 | 255 | General error — bad profile, network failure ✅ *verified* | report verbatim |
@@ -1904,16 +1709,7 @@ Every non-zero exit is routed to one handler, which:
 Codes marked ✅ were reproduced on the dev machine; the remainder are from AWS
 documentation.
 
-**Codes 1 and 2 are partial success, not failure, and only occur for `aws s3`
-subcommands.** A recursive delete that removes 900 of 1000 objects exits
-non-zero. Treating that as a flat failure and skipping the refresh leaves the
-user looking at 900 objects that no longer exist — a worse outcome than the
-original error. These two codes must therefore route to a distinct
-`s3-manager-partial-error` condition that reports the retained stderr *and*
-proceeds with cache invalidation and re-listing.
-
-Code 252 indicates the package constructed an invalid command line, so its
-report should invite a bug report rather than blame the user.
+**Codes 1 and 2 are partial success, not failure, and only occur for `aws s3` subcommands.** A recursive delete that removes 900 of 1000 objects exits non-zero. Treating that as a flat failure and skipping the refresh leaves the user looking at 900 objects that no longer exist — a worse outcome than the original error. These two codes are marked `s3-manager-partial-error`; a write refreshes its listings after any failure, these included.
 
 **A signalled process does not report an exit code at all.** When
 `process-status` is `signal`, `process-exit-status` returns the *signal number*.
@@ -1922,16 +1718,7 @@ mean partial success — so a transfer killed outright would be reported as havi
 partly worked. The sentinel must record which of `exit` and `signal` occurred
 and classify accordingly.
 
-**Classify by stderr text, not by 253 vs 255.** Every environment failure tested
-— missing credentials, a nonexistent profile, an unreachable endpoint — returned
-**255**, never 253. Treat `{253, 255}` as one environment/credentials/network
-family and distinguish within it by matching stderr:
-
-```
-"Unable to locate credentials"                  → credentials
-"The config profile (X) could not be found"     → bad profile
-"Could not connect to the endpoint URL"         → network / endpoint
-```
+**253 and 255 are not told apart.** Every environment failure tested — missing credentials, a nonexistent profile, an unreachable endpoint — returned **255**, never 253. The report carries the CLI's stderr, which says which it was.
 
 Exit codes are glossed in the error buffer (`254` → "service error", `2` →
 "partial: some objects skipped"). The difference between a report that says
@@ -1976,12 +1763,11 @@ embedded userinfo (`https://key:secret@minio.example.com`), which a user may
 legitimately configure and which would otherwise be echoed into the error buffer
 and the mode line.
 
-Everything written to `*S3 Manager Error*`, to `mode-line-process`, and to the
-echo area passes through `s3-manager--redact`, which masks at minimum:
+The CLI's stderr and the rendered command line pass through `s3-manager--redact` before they reach `*S3 Manager Error*` or the echo area, as does a command handed over (§11.11). It masks:
 
 - URL userinfo — `://user:PASS@` → `://user:***@`
 - `X-Amz-Signature=`, `X-Amz-Credential=`, `X-Amz-Security-Token=` query values
-- `aws_secret_access_key = …` / `AWS_SESSION_TOKEN=…` assignments
+- `aws_secret_access_key = …` (or `secret_access_key: …`) and `AWS_SESSION_TOKEN=…` assignments
 - `AKIA…` / `ASIA…` access key IDs
 
 The access key ID is not itself a secret, but it identifies an account and users
@@ -1997,12 +1783,7 @@ sensitive, so the buffer is ordinary and killable and is never written to disk.
 
 ## 14. Repository layout and tooling
 
-**[CORRECTED] The package is no longer a single file.** v0.1.0 shipped one
-2100-line file and v0.2.0 grew it to 2532, at which point it was reported
-unnavigable. Each file now requires only the ones below it. The layering
-runs backwards in two places: the keymap binds commands defined above it, and
-`s3-manager-open` calls `s3-manager-view`. Those are `declare-function`ed, since a `#'` reference to an undefined function
-is a warning and warnings are fatal here.
+**The package is several layered files.** Each file requires only the ones below it. The layering runs backwards in two places: the keymap binds commands defined above it, and `s3-manager-open` calls `s3-manager-view`. Those are `declare-function`ed, since a `#'` reference to an undefined function is a warning and warnings are fatal here.
 
 The order, lowest first: `core` → `process` → `model` → `ui` → `operation` → `transfer` → `view`/`delete`/`copy`/`folder`. Each of the last four requires only what it uses: `view` and `copy` call download functions and so require `transfer`; `delete` and `folder` stop at `operation`.
 
@@ -2024,20 +1805,9 @@ LICENSE                 GPL-3.0
 doc/SPEC.md             this document
 test/
   s3-manager-test.el   ERT suite
-  fixtures/
-    list-buckets.json
-    list-objects-root.json
-    list-objects-nested.json
-    list-objects-truncated.json     ; contains NextToken
-    list-objects-empty.json
-    list-objects-dir-marker.json    ; Contents includes the prefix itself
-    delete-objects-partial.json     ; exit 0 with a non-empty Errors array
-    error-access-denied.txt         ; a recorded stderr body
+  fake-aws             shell script standing in for the CLI
+  fixtures/            recorded JSON responses
 ```
-
-Deliberately one file, not a package directory. At this size a single
-well-organized file is easier to navigate, byte-compile and reason about, and
-nothing in it has an independent reuse story that would justify separation.
 
 ### 14.1 Eask
 
@@ -2047,24 +1817,20 @@ nothing in it has an independent reuse story that would justify separation.
 so the suite is never blocked on the tool.
 
 ```elisp
-(package "s3-manager" "0.1.0" "Manage S3 objects from Emacs")
-(website-url "https://github.com/minh/s3-manager.el")
+(package "s3-manager" "0.5.0" "Manage S3 objects from Emacs")
+(website-url "https://github.com/nqminhuit/s3-manager.el")
 (keywords "tools" "convenience")
 (package-file "s3-manager.el")
+(files "s3-manager*.el")
 (script "test" "eask test ert ./test/s3-manager-test.el")
 (source "gnu")
-(source "melpa")
 (depends-on "emacs" "29.1")
 (setq byte-compile-error-on-warn t)
 ```
 
 ### 14.2 Quality bar
 
-Per the project decision, this targets **clean personal-use quality, not MELPA
-submission**: docstrings on every public symbol, a clean byte-compile with
-`byte-compile-error-on-warn`, and consistent `s3-manager-` / `s3-manager--`
-prefixing. `package-lint` and full `checkdoc` conformance are explicitly *not*
-gates for this release; §17 lists them as v0.2 work.
+Per the project decision, this targets **clean personal-use quality, not MELPA submission**: docstrings on every public symbol, a clean byte-compile with `byte-compile-error-on-warn`, and consistent `s3-manager-` / `s3-manager--` prefixing. `package-lint` and full `checkdoc` conformance are explicitly *not* gates.
 
 **Where the reasoning lives.** A docstring states the rule; this document holds
 the measurement behind it. The split was made after v0.5.0, when prose had
@@ -2086,23 +1852,9 @@ every `defun`, so the target is one or two lines, never none.
 
 ### 15.1 The seam
 
-All tests replace exactly one function — `s3-manager--aws-async` — with a stub
-that invokes `on-success` (or `on-error`) **synchronously** with fixture data:
+The tests leave `s3-manager--aws-async` in place and point `s3-manager-aws-program` at `test/fake-aws`, a shell script whose stdout, stderr, exit code and delay come from environment variables (the `s3-manager-test--with-fake-aws` macro). That exercises the real `make-process`, stderr pipe, completion barrier and coding systems, offline. A few tests also wrap the transport to count or to answer calls.
 
-```elisp
-(defmacro s3-manager-test--with-response (json &rest body)
-  (declare (indent 1))
-  `(cl-letf (((symbol-function 's3-manager--aws-async)
-              (lambda (args &rest keys)
-                (push args s3-manager-test--calls)
-                (funcall (plist-get keys :on-success) ,json)
-                nil)))
-     ,@body))
-```
-
-Capturing `args` on every call means argv construction is directly assertable —
-which is the highest-value thing to test, since a wrong flag is the most likely
-defect and the one hardest to notice by eye.
+The double records every argument vector it was given, so argv construction is directly assertable — which is the highest-value thing to test, since a wrong flag is the most likely defect and the one hardest to notice by eye.
 
 No test touches the network or reads `~/.aws`.
 
@@ -2126,14 +1878,9 @@ Verified on this machine:
   **exit 252**, `the following arguments are required: --bucket, --key`.
 - An invented flag (`--no-such-flag x`) → **exit 252**.
 
-So the parser runs fully and rejects bad command lines offline. This gives the
-fixture-only suite a genuine integration check on the one thing fixtures cannot
-cover: whether the commands we construct are commands the CLI accepts.
+So the parser runs fully and rejects bad command lines offline. The tests tagged `cli` feed it what the package's own argument builders return.
 
-**Limitation — the pagination flags must be excluded.** `--max-items`,
-`--page-size` and `--starting-token` are client-side options that botocore
-folds into a `PaginationConfig` structure, which the skeleton generator does not
-recognise:
+**Limitation — the CLI's paging flags cannot be validated this way** (the package passes none of them). `--max-items`, `--page-size` and `--starting-token` are client-side options that botocore folds into a `PaginationConfig` structure, which the skeleton generator does not recognise:
 
 ```
 Parameter validation failed:
@@ -2141,9 +1888,7 @@ Unknown parameter in input: "PaginationConfig", must be one of: Bucket,
 Delimiter, EncodingType, MaxKeys, Prefix, ContinuationToken, ...
 ```
 
-The check therefore validates the **service-level** arguments only. Strip the
-three pagination flags before running it. Verified: the same command exits 0
-without them and 252 with them.
+The check therefore validates the **service-level** arguments only. Verified: the same command exits 0 without them and 252 with them.
 
 Gate these on `(executable-find "aws")` and skip otherwise, so the suite still
 runs on a machine without the CLI.
@@ -2161,35 +1906,30 @@ responses.
 - `display-name` strips the request prefix; directories keep the trailing `/`.
 - An empty prefix (neither key present) yields no entries and does not error.
 - **The directory-marker entry whose `Key` equals the request prefix is dropped.**
-- Sizes format correctly across boundaries (0 B, 999 B, 1.0 KB, 1.8 GB).
+- Sizes format correctly across boundaries (bytes, KiB, MiB, GiB).
 - Directories sort before objects under every sort column.
 - Directories still sort first when any column's sort is reversed.
 - `s3-manager--sort-by-size` orders correctly with nil sizes present.
-- A fresh object-listing buffer defaults to Modified (UTC), reversed (newest first);
-  a fresh bucket-list buffer defaults to Name, ascending.
+- A fresh object-listing buffer defaults to Modified (UTC), reversed (newest first); a fresh bucket-list buffer defaults to Name, ascending.
 
 **Argv construction** — assert the exact list for each of:
 
-- `list-buckets`; `list-objects-v2` at root (no `--prefix`) and nested;
-- a continuation request carrying `--starting-token`;
-- `s3 cp`, `s3 cp --recursive`, `s3api delete-object`, `s3api delete-objects`,
-  `s3 rm --recursive`;
-- with and without an endpoint override, and with the endpoint alist taking
-  precedence over the scalar.
+- `list-buckets`; `list-objects-v2` at root (no `Prefix`) and nested;
+- a continuation request carrying `ContinuationToken`;
+- `s3 cp`, `s3 cp --recursive`, `s3api delete-object`, `s3api delete-objects`, `s3 rm --recursive`;
+- with and without an endpoint override, and with the endpoint alist taking precedence over the scalar.
 
 **Pagination**
 
-- A response containing `NextToken` sets `s3-manager--next-token` and the
-  "more" indicator.
+- A response containing `NextContinuationToken` sets `s3-manager--next-token` and the "more" indicator.
 - `load-more` appends rather than replaces, and preserves earlier entries.
-- A response without `NextToken` clears the indicator.
+- A response without `NextContinuationToken` clears the indicator.
 
 **Cache**
 
 - Two listings of the same key issue one request.
-- `g` forces a second request.
-- A recursive delete of `P` evicts `P` and every key beneath it, and nothing
-  else.
+- `g r` forces a second request.
+- A recursive delete of `P` evicts `P` and every key beneath it, and nothing else.
 
 **Errors**
 
@@ -2209,31 +1949,17 @@ responses.
 invisible in normal use and expensive to rediscover:
 
 - Empty stdout yields zero entries rather than signalling `json-end-of-file`.
-- The progress filter recovers a CR-delimited segment that has been **split
-  across two filter chunks**.
-- A stderr payload arriving *after* the main sentinel is still present in the
-  error report (the §4.3 barrier). Simulate by driving the two sentinels in
-  both orders.
-- The stderr text in a report contains no `Process … finished` line (§4.3
-  trap 1).
-- Exit codes 1 and 2 from an `aws s3` subcommand produce
-  `s3-manager-partial-error` **and still trigger a refresh**; 254 does not.
+- The progress filter recovers a CR-delimited segment that has been **split across two filter chunks**.
+- A stderr payload arriving *after* the main sentinel is still present in the error report (the §4.3 barrier). Simulate by driving the two sentinels in both orders.
+- The stderr text in a report contains no `Process … finished` line (§4.3 trap 1).
+- Exit codes 1 and 2 from an `aws s3` subcommand produce `s3-manager-partial-error` **and still trigger a refresh**; 254 is an ordinary `s3-manager-cli-error`.
 - `s3-manager--redact` masks URL userinfo and `AKIA…` in a sample stderr.
 
 ---
 
 ### 15.2.1 Cases added for v0.2.0
 
-Upload argv for both forms, including the trailing slash that keeps a
-directory's leaf; key derivation and its refusals; the `head-object`
-discrimination, with 403, 255 and a timeout each asserted *not* to mean
-absence; the overwrite prompt and what declining does; the sentinel-to-timer
-hop; cache invalidation naming the destination rather than the current prefix;
-point restoration by key; the dry run sharing every decisive argument with the
-upload; the Dired batch — one prompt, one refresh, failures counted, remote
-sources refused; and two hygiene tests over every source file, since splitting
-the package introduced a file-local-variables trap that no functional test
-would catch.
+Upload argv for both forms, including the trailing slash that keeps a directory's leaf; key derivation and its refusals; the `head-object` discrimination, with 403, 255 and a timeout each asserted *not* to mean absence; the overwrite prompt and what declining does; the sentinel-to-timer hop; cache invalidation naming the destination rather than the current prefix; point restoration by key; the dry run sharing every decisive argument with the upload; the Dired batch — one prompt, one refresh, failures counted, remote sources refused; and hygiene tests over every source file, since splitting the package introduced a file-local-variables trap that no functional test would catch.
 
 ---
 
@@ -2245,25 +1971,18 @@ Each release is complete when this runs end to end against a real endpoint.
 2. `*s3: production*` lists buckets; Emacs stayed responsive throughout.
 3. `RET` on `media` → `*s3: production/media*` showing:
    ```
-     videos/                      -          -
-     images/                      -          -
-     README.md                1.2 KB   2026-09-01
+           -  -                    videos/
+           -  -                    images/
+     1.2 KiB  2026-09-01 17:40:06  README.md
    ```
 4. `RET` on `videos/` → descends; header line reads `s3://media/videos/`.
-5. `C` on `old.mp4`, with no other window → destination prompt → file appears
-   locally; progress was visible in the mode line; Emacs remained usable
-   during the transfer.
-6. `^` → back at `videos/`, **with point on `old.mp4`**.
-7. `C` on `2026/`, with no other window → destination prompt → the whole
-   prefix downloads.
-8. `d` `d` `d` on three objects, `x` → `Delete 3 objects from s3://media/videos/
-   (a, b, c)?` → confirm → one `delete-objects` call → buffer refreshes without
-   them.
+5. `C` on `old.mp4`, with no other window → destination prompt → file appears locally; progress was visible in the mode line; Emacs remained usable during the transfer.
+6. `^` → back at the bucket root, **with point on `videos/`**.
+7. `C` on `2026/`, with no other window → destination prompt → the whole prefix downloads.
+8. `d` `d` `d` on three objects, `x` → `Delete 3 objects from s3://media/videos/ (a, b, c)?` → confirm → one `delete-objects` call → buffer refreshes without them.
 9. `D` on `videos/` → `yes-or-no-p` requiring the full word → recursive delete.
-10. In a bucket with more than 1000 keys under one prefix: the first page
-    renders promptly, the footer offers `+`, and `+` appends the next page.
-11. Revoking `s3:DeleteObject` and retrying: `AccessDenied` is reported in the
-    echo area and in `*S3 Manager Error*`, and the package continues to work.
+10. In a bucket with more than 1000 keys under one prefix: the first page renders promptly, the header line offers `+`, and `+` appends the next page.
+11. Revoking `s3:DeleteObject` and retrying: `AccessDenied` is reported in the echo area and in `*S3 Manager Error*`, and the package continues to work.
 
 ### v0.2.0 adds
 
@@ -2387,9 +2106,9 @@ They are listed so that "covered" is never mistaken for "tried".
 | ~~0.3.0~~ | ~~Copy and move between S3 locations~~ | **Shipped** — §11.10 |
 | ~~0.4.0~~ | ~~Hand over the command for a large transfer~~ | **Shipped** — §11.11, issue #1 |
 | ~~0.5.0~~ | ~~General marks~~ | **Shipped** — §9.3, §9.3.1 |
-| 0.6.0 | Idle-based transfer watchdog, and the cleanup defects on the same code path | Partly — see §11.8; the current answer is no timeout at all |
+| 0.6.0 | Idle-based transfer watchdog, and the cleanup defects on the same code path; `s3-manager--check-cli` gets its caller | Partly — see §18.1.1; the current answer is no timeout at all |
 | 0.7.0 | Close the live verification debt | Yes — §16 already names every item; what is missing is having run them |
-| 1.0.0 | Stable public API | Partly — §10 names the 32 commands and the 13 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
+| 1.0.0 | Stable public API | Partly — §10 names the 32 commands and the 14 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
 | ~~post-1.0~~ | ~~Concurrent transfer queue~~ | **Shipped** — §9.3.2 |
 | post-1.0 | Metadata, versions, ACL | Partly — needs extra columns; `s3api head-object` is already used by the upload probe |
 
@@ -2397,13 +2116,7 @@ They are listed so that "covered" is never mistaken for "tried".
 wholesale), recursive listing in the UI (deliberately excluded — see §5.1), or
 server-side sync.
 
-**Distribution is GitHub only.** MELPA submission is not planned, so
-`package-lint` conformance is not a release gate. For the record, the multi-file
-layout is already clean under it: with `package-lint-main-file` set to
-`s3-manager.el` the seven secondary files report nothing, and the entry point
-reports one cosmetic warning about the summary line. Linting the secondary files
-without that setting produces noise, because each is then judged as a package of
-its own.
+**Distribution is GitHub only.** MELPA submission is not planned, so `package-lint` conformance is not a release gate. For the record, the multi-file layout was clean under it when measured, at eight files: with `package-lint-main-file` set to `s3-manager.el` the seven secondary files report nothing, and the entry point reports one cosmetic warning about the summary line. Linting the secondary files without that setting produces noise, because each is then judged as a package of its own.
 
 ---
 
@@ -2420,7 +2133,7 @@ credentials. **No live S3 API calls were made.**
 | `--starting-token` | ✅ present | resume point; takes the `NextToken` from a prior response |
 | `--page-size` | ✅ present | items per underlying API call (network tuning) |
 | `--max-items` | ✅ present | items returned to the caller; triggers `NextToken` in output |
-| `--no-paginate` | present | disables auto-pagination entirely; not used |
+| `--no-paginate` | present | disables auto-pagination entirely; used by every listing (§5.3) |
 
 Help text, verbatim: *"`NextToken` is provided in the command's output. To
 resume pagination, provide the `NextToken` value in the `--starting-token`
@@ -2497,16 +2210,11 @@ itself.
 | Command | Keys |
 |---|---|
 | `list-buckets` | `Buckets[].Name`, `Buckets[].CreationDate` |
-| `list-objects-v2` (auto-paginated) | `Contents[].Key`, `.Size`, `.LastModified`, `.StorageClass`; `CommonPrefixes[].Prefix`; `Prefix`; `NextToken` |
+| `list-objects-v2` (`--no-paginate`) | `Contents[].Key`, `.Size`, `.LastModified`, `.StorageClass`; `CommonPrefixes[].Prefix`; `NextContinuationToken` |
 | `delete-object` | *(none — exit code only)* |
 | `delete-objects` | `Deleted[].Key`; **`Errors[].Key`, `.Code`, `.Message`** |
 
-Keys that **do not exist** in auto-paginated `list-objects-v2` output, despite
-appearing in the S3 API documentation and in `--generate-cli-skeleton`:
-`Name`, `KeyCount`, `MaxKeys`, `IsTruncated`, `Delimiter`, `EncodingType`,
-`ContinuationToken`, `NextContinuationToken`. Botocore aggregates `Contents` and
-`CommonPrefixes` and discards the rest. They reappear only under
-`--no-paginate`, which this package never uses.
+Keys that **do not exist** in auto-paginated `list-objects-v2` output, despite appearing in the S3 API documentation and in `--generate-cli-skeleton`: `Name`, `KeyCount`, `MaxKeys`, `IsTruncated`, `Delimiter`, `EncodingType`, `ContinuationToken`, `NextContinuationToken`. Botocore aggregates `Contents` and `CommonPrefixes` and discards the rest. They reappear under `--no-paginate`.
 
 ### 18.3.1 Stream routing
 
@@ -2527,7 +2235,7 @@ appearing in the S3 API documentation and in `--generate-cli-skeleton`:
 | `--max-items 10 --page-size 5` | `{"ContinuationToken": "…"}` | O(1) |
 | `--max-items 12 --page-size 5` | `{"ContinuationToken": "…", "boto_truncate_amount": 2}` | O(1) + 2 discarded |
 
-Hence the §5.3.1 rule that the two flags are always equal.
+The package passes neither flag (§5.3.1).
 
 **Confirmed against a live endpoint.** With `--max-items` and `--page-size`
 both 3, against a prefix holding nine objects, the returned token decoded to:
@@ -2539,10 +2247,7 @@ both 3, against a prefix holding nine objects, the returned token decoded to:
 — no `boto_truncate_amount`, i.e. a pure server-side cursor. Three pages took
 exactly three API calls and produced nine distinct keys.
 
-`--no-paginate` is **not** an escape hatch: it returns the raw
-`NextContinuationToken`, but the CLI exposes **no `--continuation-token` flag in
-its documented synopsis** to send it back, and it is mutually exclusive with
-`--page-size`/`--max-items`/`--starting-token` (hard error, exit 252).
+`--no-paginate` returns the raw `NextContinuationToken`. The CLI's documented synopsis has no `--continuation-token` option to send it back, so §5.3 sends it as `ContinuationToken` in `--cli-input-json`; `--no-paginate` is mutually exclusive with `--page-size`/`--max-items`/`--starting-token` (hard error, exit 252).
 
 ### 18.4 Exit codes reproduced locally
 
@@ -2577,6 +2282,11 @@ hard way.
 | `make-process` with remote `default-directory` | no error — subprocess silently runs in `$HOME` |
 | `make-process` with deleted `default-directory` | signals `(file-missing "Setting current directory" …)` |
 | `set-process-sentinel` to `#'ignore` before `delete-process` | callback suppressed; without it, sentinel fires with `"killed"` |
+| `json-available-p` | `t` here — but native JSON was **optional** in Emacs 29 |
+| `process-connection-type` default | `t`, i.e. a **pty** — `:connection-type 'pipe` is mandatory |
+| `tabulated-list-mode` `revert-buffer-function` | set to the **synchronous** `tabulated-list-revert`; must be overridden |
+| `tabulated-list-format` `SORT` of `t` | sorts the **rendered string** — `"9 B"` sorts after `"1.8 GB"` |
+| `tabulated-list-put-tag` | no-ops silently when `tabulated-list-padding` is 0 |
 
 ### 18.7 Dired's `C` under `evil-collection`, measured for 0.4.0
 
@@ -2617,12 +2327,6 @@ into, which looks like the package declining to upload rather than like a
 binding that never fired.
 
 ---
-
-| `json-available-p` | `t` here — but native JSON was **optional** in Emacs 29 |
-| `process-connection-type` default | `t`, i.e. a **pty** — `:connection-type 'pipe` is mandatory |
-| `tabulated-list-mode` `revert-buffer-function` | set to the **synchronous** `tabulated-list-revert`; must be overridden |
-| `tabulated-list-format` `SORT` of `t` | sorts the **rendered string** — `"9 B"` sorts after `"1.8 GB"` |
-| `tabulated-list-put-tag` | no-ops silently when `tabulated-list-padding` is 0 |
 
 ### 18.8 MinIO refuses `..` in a key; S3 does not
 
@@ -2688,7 +2392,7 @@ user's config, where the opposite had been predicted.
 
 ---
 
-## 19. Implementation order
+## 19. Implementation order (history: how v0.1.0 was built)
 
 Build the vertical slice that proves the architecture before building breadth —
 and build **the transport async and stderr-separated from the very first

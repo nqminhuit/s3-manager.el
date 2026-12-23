@@ -40,6 +40,8 @@ From GitHub:
   :commands (s3-manager s3-manager-switch-profile))
 ```
 
+The `:vc` keyword needs Emacs 30; on 29.1, install with `M-x package-vc-install` and the same URL.
+
 ## Usage
 
 `M-x s3-manager` asks which profile to use, then lists its buckets.
@@ -62,13 +64,14 @@ From GitHub:
 | `D` | delete the object, or the prefix recursively |
 | `!` | show the accumulated error reports |
 | `C-c C-k` | cancel the operations running from this buffer |
+| `S` | sort by the column at point |
 | `n` / `p` / `q` | next line / previous line / bury |
 
 The `S3` menu in the menu bar holds the same commands, and the dry runs and profile commands besides.
 
-**`C` downloads.** With nothing in the other window it prompts for a path; with
-Dired there it uses that directory, honouring `dired-dwim-target`. A prefix
-comes down recursively.
+**`C` downloads.** With nothing in the other window it prompts for a path, offering `s3-manager-download-directory`. A prefix comes down recursively. To have it offer the directory of a Dired buffer in the other window, set `dired-dwim-target` to non-nil; it is nil by default.
+
+`M-x s3-manager-get` downloads the marked objects, or the object at point, and `M-x s3-manager-get-recursive` downloads everything under the prefix at point. Both download even when another listing is in the other window, where `C` would copy server-side.
 
 `C`, `c`, `r` and the downloads act on the marked objects, or on the entry at
 point when nothing is marked — see [Marks](#marks).
@@ -79,7 +82,7 @@ Also `M-x`: `s3-manager-switch-profile`, `s3-manager-get`,
 `s3-manager-clear-cache`, `s3-manager-forget-profiles`,
 `s3-manager-list-profiles`.
 
-Nothing to configure for Evil. The keys in the table above (except `n` and `p`), plus `S` to sort, take precedence over Evil's; every other key, `h`, `0`, `?`, `n` and `SPC` included, does what Evil says, so move with `j` and `k`. A key you add to `s3-manager-mode-map`, with `keymap-set` or `evil-define-key`, works too, even after the package has loaded.
+Nothing to configure for Evil. The keys in the table above, except `n` and `p`, take precedence over Evil's; every other key, `h`, `0`, `?`, `n` and `SPC` included, does what Evil says, so move with `j` and `k`. A key you add to `s3-manager-mode-map`, with `keymap-set` or `evil-define-key`, works too, even after the package has loaded.
 
 **One exception, if you have made `m` a prefix** — `mhh`, `mcc` and the like
 bound in `global-map`. A global prefix outranks even an overriding map, so `m`
@@ -180,9 +183,7 @@ into a terminal and leave it running there. It is the command that would have
 run — profile, endpoint and all — because both are built from the same
 argument vector.
 
-A recursive upload or S3-to-S3 copy does not ask: it already demands a typed
-`yes`, and two questions for one action is worse than none. Set the option to
-`nil` to switch the offer off entirely.
+A recursive upload or S3-to-S3 copy does not ask: it already demands a typed `yes`, and two questions for one action is worse than none. Neither does the upload from Dired. Set the option to `nil` to switch the offer off entirely.
 
 ### Running operations
 
@@ -190,11 +191,9 @@ The mode line shows what is running and, during a batch, how far it has got. `C-
 
 ### Two windows
 
-With a Dired buffer beside a listing, `C` copies toward the other window in
-both directions, and marks decide what moves at either end. With a *second S3
-listing* there instead, `C` copies the marked objects into its prefix,
-server-side. `P` defaults its path there too. For the Dired half, bind it
-yourself:
+With a Dired buffer beside a listing, `C` copies toward the other window in both directions, and marks decide what moves at either end. With a *second S3 listing* there instead, `C` copies the marked objects into its prefix, server-side. `P` defaults its path to the Dired directory too, under the same `dired-dwim-target` setting.
+
+`P` uploads one file or directory into the listing's prefix. From Dired, `M-x s3-manager-dired-upload` uploads the marked files, or the file at point, into the listing in the other window; with none visible it uses the only open object listing, or asks which. To have `C` do that in Dired, bind it yourself:
 
 ```elisp
 (keymap-set dired-mode-map "C" #'s3-manager-dired-do-copy)
@@ -262,8 +261,7 @@ Or from Emacs, with `s3-manager-endpoint-alist` / `s3-manager-endpoint-url`.
 | `s3-manager-endpoint-alist` | `nil` | per-profile endpoint override |
 | `s3-manager-endpoint-url` | `nil` | endpoint override for all profiles |
 
-Listings are cached per `(profile, endpoint, bucket, prefix)`; nothing expires
-on a timer, since `g` is one keystroke.
+Listings are cached per `(profile, endpoint, bucket, prefix)`; nothing expires on a timer, since `g r` re-reads one.
 
 A refresh, including the one after a delete, copy or upload, fetches as many pages as you had loaded with `+`, and each window stays on its row.
 
