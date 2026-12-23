@@ -18,7 +18,7 @@
 (require 's3-manager-core)
 (require 's3-manager-process)
 (require 's3-manager-ui)
-(require 's3-manager-transfer)
+(require 's3-manager-operation)
 
 (defun s3-manager--directory-key (name prefix)
   "Return the folder key for relative NAME under PREFIX.
@@ -52,13 +52,13 @@ that key is left intact.  No local directory or temporary file is needed."
                prefix))
          (uri (s3-manager--uri bucket key)))
     (s3-manager--head-object
-     bucket key
+     bucket key "Create folder"
      (lambda (_response)
        (message "S3: %s already exists; left unchanged" uri)
        (s3-manager--after-create-directory profile bucket key))
      (lambda ()
        (s3-manager--aws-async
-        (list "s3api" "put-object" "--bucket" bucket "--key" key)
+        (s3-manager--s3api-args "put-object" "--bucket" bucket "--key" key)
         :profile profile :buffer (current-buffer) :parse nil
         ;; No listing registration or generation: navigation must not cancel
         ;; the write or redirect its completion to a different prefix.

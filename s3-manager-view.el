@@ -23,6 +23,7 @@
 (require 's3-manager-process)
 (require 's3-manager-model)
 (require 's3-manager-ui)
+(require 's3-manager-operation)
 (require 's3-manager-transfer)
 
 ;;;; Viewing

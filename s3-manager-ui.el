@@ -366,7 +366,7 @@ advance; TARGET wins when both are given."
     (s3-manager--aws-async
      (if objects
          (s3-manager--list-objects-args)
-       '("s3api" "list-buckets" "--output" "json"))
+       (s3-manager--s3api-args "list-buckets"))
      :profile s3-manager--profile
      :buffer origin
      :generation generation
@@ -575,7 +575,9 @@ CONTINUATION-TOKEN, when given, resumes a truncated listing.
 
 `--no-paginate' makes one invocation exactly one S3 request.  See
 `s3-manager-page-size' for why `--max-items' cannot replace `--max-keys'."
-  (append (list "s3api" "list-objects-v2" "--bucket" s3-manager--bucket)
+  (apply #'s3-manager--s3api-args "list-objects-v2"
+         "--bucket" s3-manager--bucket
+         (append
           ;; Omitted at the bucket root: an empty --prefix says nothing.
           (unless (string-empty-p s3-manager--prefix)
             (list "--prefix" s3-manager--prefix))
@@ -583,8 +585,7 @@ CONTINUATION-TOKEN, when given, resumes a truncated listing.
                 "--no-paginate"
                 "--max-keys" (number-to-string s3-manager-page-size))
           (when continuation-token
-            (list "--continuation-token" continuation-token))
-          (list "--output" "json")))
+            (list "--continuation-token" continuation-token)))))
 
 
 ;;;; Navigation

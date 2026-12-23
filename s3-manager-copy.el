@@ -26,6 +26,7 @@
 (require 's3-manager-process)
 (require 's3-manager-model)
 (require 's3-manager-ui)
+(require 's3-manager-operation)
 (require 's3-manager-transfer)
 
 ;;;; The job
@@ -232,12 +233,7 @@ other than what it previews.
 metadata directive, and naming it would only pin us to it."
   (append (list "s3" (if (s3-manager-job-move job) "mv" "cp")
                 (s3-manager--job-source-uri job) (s3-manager--job-uri job))
-          (when (s3-manager-job-recursive job) '("--recursive"))
-          (if dry-run
-              '("--dryrun")
-            ;; No --quiet and no --only-show-errors: both suppress the
-            ;; progress the mode line depends on.
-            '("--progress-frequency" "1"))))
+          (s3-manager--s3-flags (s3-manager-job-recursive job) dry-run)))
 
 (defun s3-manager--copy-start (job &optional done)
   "Run JOB, refreshing both ends when it stops, either way.
@@ -339,28 +335,10 @@ objects in backup/videos/ means saying so at the prompt."
     (when (s3-manager--offer-command
            (s3-manager--copy-args job) (s3-manager--job-describe job)
            (s3-manager-job-size job))
-      (s3-manager--copy-probe job))))
-
-(defun s3-manager--copy-probe (job)
-  "Check whether JOB's destination exists, then run it.
-`aws s3 cp' overwrites without a word here too, so `s3api head-object'
-is the only way to ask -- against the destination's bucket, which need
-not be the one on screen."
-  (let ((uri (s3-manager--job-uri job)))
-    (message "S3: checking %s..." uri)
-    (s3-manager--head-object
-     (s3-manager-job-bucket job) (s3-manager-job-key job)
-     (lambda (response)
-       (s3-manager--confirm-overwrite response uri
-                                      (s3-manager--job-aborted job))
-       (s3-manager--copy-start job))
-     (lambda () (s3-manager--copy-start job))
-     (lambda ()
-       (unless (s3-manager--confirm-late
-                (format "Could not check whether %s exists.  %s anyway? "
-                        uri (s3-manager--job-verb job t)))
-         (user-error "%s" (s3-manager--job-aborted job)))
-       (s3-manager--copy-start job)))))
+      (s3-manager--probe-then
+       (s3-manager-job-bucket job) (s3-manager-job-key job)
+       (s3-manager--job-verb job t)
+       (lambda () (s3-manager--copy-start job))))))
 
 ;;;; The command
 
@@ -412,22 +390,28 @@ part-way leaves anything it did not reach at the source."
   (interactive)
   (s3-manager--copy-command t))
 
+(defun s3-manager--read-copy-job (entry move prompt)
+  "Read a destination after PROMPT and return the job copying ENTRY there.
+With MOVE the job is a move."
+  (let ((destination
+         (s3-manager--read-destination
+          prompt
+          (s3-manager--uri s3-manager--bucket
+                           (s3-manager--key-into
+                            s3-manager--prefix
+                            (s3-manager-entry-display-name entry))))))
+    (s3-manager--copy-job entry (car destination) (cdr destination) move)))
+
 (defun s3-manager--copy-one (entry move)
   "Copy ENTRY to a key read from the minibuffer, or with MOVE, move it."
   (unless (s3-manager-entry-p entry)
     (user-error "%s buckets is not supported"
                 (if move "Renaming" "Copying")))
-  (let* ((destination
-          (s3-manager--read-destination
-           (format "%s %s to: " (if move "Move" "Copy")
-                   (s3-manager-entry-display-name entry))
-           (s3-manager--uri s3-manager--bucket
-                            (s3-manager--key-into
-                             s3-manager--prefix
-                             (s3-manager-entry-display-name entry)))))
-         (job (s3-manager--copy-job entry (car destination)
-                                    (cdr destination) move)))
-    (s3-manager--copy-confirm job)))
+  (s3-manager--copy-confirm
+   (s3-manager--read-copy-job
+    entry move
+    (format "%s %s to: " (if move "Move" "Copy")
+            (s3-manager-entry-display-name entry)))))
 
 (defun s3-manager--copy-many (entries move)
   "Copy ENTRIES into one destination prefix, or with MOVE, move them.
@@ -581,39 +565,19 @@ would be replaced -- the caveat `s3-manager-upload-dry-run' carries."
   (let ((entry (s3-manager--entry-at-point)))
     (unless (s3-manager-entry-p entry)
       (user-error "Buckets cannot be copied"))
-    (let* ((destination
-            (s3-manager--read-destination
-             (format "Preview %s of %s to: "
-                     (if move "move" "copy")
-                     (s3-manager-entry-display-name entry))
-             (s3-manager--uri s3-manager--bucket
-                              (s3-manager--key-into
-                               s3-manager--prefix
-                               (s3-manager-entry-display-name entry)))))
-           (job (s3-manager--copy-job entry (car destination)
-                                      (cdr destination) move)))
+    (let ((job (s3-manager--read-copy-job
+                entry move
+                (format "Preview %s of %s to: "
+                        (if move "move" "copy")
+                        (s3-manager-entry-display-name entry)))))
       (message "S3: listing what %s would do..." (s3-manager--job-describe job))
-      (s3-manager--aws-async
+      (s3-manager--run-dry-run
        (s3-manager--copy-args job t)
-       :profile s3-manager--profile
-       :buffer (current-buffer)
-       :parse nil
-       ;; Enumerates the whole prefix; no fixed deadline fits one.
-       :timeout s3-manager-transfer-timeout
-       :name "s3-copy-dryrun"
-       :on-success
-       (lambda (output)
-         (s3-manager--show-dry-run
-          (format "Would %s %s to %s:"
-                  (s3-manager--job-verb job)
-                  (s3-manager--job-source-uri job)
-                  (s3-manager--job-uri job))
-          output))
-       :on-error
-       (lambda (err)
-         (s3-manager--report-error
-          err (format "s3 %s --dryrun"
-                      (if (s3-manager-job-move job) "mv" "cp"))))))))
+       (format "Would %s %s to %s:"
+               (s3-manager--job-verb job)
+               (s3-manager--job-source-uri job)
+               (s3-manager--job-uri job))
+       (format "s3 %s --dryrun" (if (s3-manager-job-move job) "mv" "cp"))))))
 
 (provide 's3-manager-copy)
 

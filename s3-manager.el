@@ -46,6 +46,7 @@
 (require 's3-manager-process)
 (require 's3-manager-model)
 (require 's3-manager-ui)
+(require 's3-manager-operation)
 (require 's3-manager-transfer)
 (require 's3-manager-view)
 (require 's3-manager-delete)

@@ -22,6 +22,7 @@
 (require 's3-manager-process)
 (require 's3-manager-model)
 (require 's3-manager-ui)
+(require 's3-manager-operation)
 
 ;;;; Deletion
 
@@ -67,10 +68,9 @@ contain.  The result is one argv element, never shell input."
 
 (defun s3-manager--delete-args (bucket keys)
   "Return the `delete-objects' arguments deleting KEYS from BUCKET."
-  (list "s3api" "delete-objects"
-        "--bucket" bucket
-        "--delete" (s3-manager--delete-payload keys)
-        "--output" "json"))
+  (s3-manager--s3api-args "delete-objects"
+                          "--bucket" bucket
+                          "--delete" (s3-manager--delete-payload keys)))
 
 (defun s3-manager--delete-command (profile bucket keys)
   "Return the command lines deleting KEYS from BUCKET under PROFILE, to paste."
@@ -174,9 +174,7 @@ A failed request stops the run: its chunk and the rest stay undeleted."
   (let ((profile s3-manager--profile)
         (bucket s3-manager--bucket))
     (s3-manager--aws-async
-     (list "s3api" "delete-object"
-           "--bucket" bucket "--key" key
-           "--output" "json")
+     (s3-manager--s3api-args "delete-object" "--bucket" bucket "--key" key)
      :profile profile
      :buffer (current-buffer)
      :name "s3-delete-object"
@@ -245,20 +243,10 @@ A failed request stops the run: its chunk and the rest stay undeleted."
       (user-error "Point is not on a prefix"))
     (let ((uri (s3-manager--s3-uri (s3-manager-entry-key entry))))
       (message "S3: listing what %s would delete..." uri)
-      (s3-manager--aws-async
+      (s3-manager--run-dry-run
        (list "s3" "rm" uri "--recursive" "--dryrun")
-       :profile s3-manager--profile
-       :buffer (current-buffer)
-       :parse nil
-       ;; Enumerates every object under the prefix; no fixed deadline fits.
-       :timeout s3-manager-transfer-timeout
-       :name "s3-rm-dryrun"
-       :on-success
-       (lambda (output)
-         (s3-manager--show-dry-run (format "Would delete under %s:" uri)
-                                   output))
-       :on-error (lambda (err)
-                   (s3-manager--report-error err "s3 rm --dryrun"))))))
+       (format "Would delete under %s:" uri)
+       "s3 rm --dryrun"))))
 
 (provide 's3-manager-delete)
 
