@@ -7320,6 +7320,7 @@ changed, personal configuration would silently stop taking effect."
       (should (eq (key-binding (kbd "d")) #'s3-manager-mark-delete))
       (should (eq (key-binding (kbd "x")) #'s3-manager-execute))
       (should (eq (key-binding (kbd "R")) #'s3-manager-rename))
+      (should (eq (key-binding (kbd "w")) #'s3-manager-copy-uri))
       (should (eq (key-binding (kbd "q")) #'quit-window))
       (should (eq (key-binding (kbd "S")) (keymap-lookup s3-manager-mode-map "S"))))))
 
@@ -7694,6 +7695,70 @@ at all, because only backup/'s own listing was re-read."
             (or (alist-get 'Prefix (s3-manager-test--parameters record)) ""))
           (seq-filter (lambda (r) (member "list-objects-v2" r))
                       (s3-manager-test--argv-records file))))
+
+(defun s3-manager-test--copy-uri ()
+  "Run `s3-manager-copy-uri' on an empty kill ring; return (KILLS . MESSAGES)."
+  (let ((kill-ring nil)
+        (kill-ring-yank-pointer nil)
+        (interprogram-cut-function nil)
+        (interprogram-paste-function nil)
+        (messages nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (push (apply #'format fmt args) messages))))
+      (s3-manager-copy-uri))
+    (cons (mapcar #'substring-no-properties kill-ring) messages)))
+
+(ert-deftest s3-manager-test-copy-uri-key-is-bound ()
+  (should (eq (keymap-lookup s3-manager-mode-map "w") #'s3-manager-copy-uri)))
+
+(ert-deftest s3-manager-test-copy-uri-takes-the-row-at-point ()
+  "An object gives its own URI, a prefix one ending in a slash."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer
+     0 `((CommonPrefixes . (((Prefix . "videos/"))))
+         ,@(s3-manager-test--keys-page '("100% é (1).txt" "b.txt"))))
+    (dolist (key '("videos/" "100% é (1).txt" "b.txt"))
+      (s3-manager--goto-key key)
+      (let ((uri (concat "s3://media/" key)))
+        (should (equal (s3-manager-test--copy-uri)
+                       (list (list uri) (concat "S3: copied " uri))))))))
+
+(ert-deftest s3-manager-test-copy-uri-takes-every-marked-object-at-once ()
+  "Marked objects make one kill in listing order; a deletion flag is not a mark."
+  (s3-manager-test--in-manual-listing buffer
+    (s3-manager-test--answer
+     0 (s3-manager-test--keys-page '("a.txt" "b.txt" "c.txt" "d.txt")))
+    (puthash "c.txt" s3-manager--mark-char s3-manager--marks)
+    (puthash "a.txt" s3-manager--mark-char s3-manager--marks)
+    (puthash "b.txt" s3-manager--delete-char s3-manager--marks)
+    (s3-manager--goto-key "d.txt")
+    (should (equal (s3-manager-test--copy-uri)
+                   '(("s3://media/a.txt\ns3://media/c.txt")
+                     "S3: copied 2 addresses")))
+    ;; The objects are still there, so their marks stay.
+    (should (= 3 (hash-table-count s3-manager--marks)))))
+
+(ert-deftest s3-manager-test-copy-uri-takes-the-bucket-at-point ()
+  (with-temp-buffer
+    (s3-manager-mode)
+    (setq tabulated-list-format s3-manager--bucket-list-format)
+    (s3-manager--render-buckets
+     '((Buckets . (((Name . "media")
+                    (CreationDate . "2026-08-01T10:22:31+00:00"))))))
+    (s3-manager--goto-first-entry)
+    (should (equal (s3-manager-test--copy-uri)
+                   '(("s3://media/") "S3: copied s3://media/")))))
+
+(ert-deftest s3-manager-test-copy-uri-refuses-where-there-is-no-row ()
+  "Off the rows, or outside a listing, it signals and copies nothing."
+  (let ((kill-ring (list "kept")))
+    (s3-manager-test--in-object-buffer
+      (goto-char (point-max))
+      (should-error (s3-manager-copy-uri) :type 'user-error))
+    (with-temp-buffer
+      (should-error (s3-manager-copy-uri) :type 'user-error))
+    (should (equal kill-ring '("kept")))))
 
 (ert-deftest s3-manager-test-rename-key-is-bound ()
   (should (eq (keymap-lookup s3-manager-mode-map "r") #'s3-manager-rename)))

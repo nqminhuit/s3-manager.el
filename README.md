@@ -57,8 +57,9 @@ The `:vc` keyword needs Emacs 30; on 29.1, install with `M-x package-vc-install`
 | `C` | copy toward the other window — download, or a server-side copy into another listing |
 | `c` | copy to another S3 location, server-side |
 | `r` / `R` | rename, or move elsewhere in S3 |
+| `w` | copy the `s3://` address to the kill ring; marked objects give one per line |
 | `P` | upload a local file, or a directory recursively |
-| `m` | mark, for `C` / `c` / `r` and the downloads |
+| `m` | mark, for `C` / `c` / `r` / `w` and the downloads |
 | `d` / `x` | flag for deletion; delete everything flagged |
 | `u` / `U` | unmark at point / unmark everything, either kind |
 | `D` | delete the object, or the prefix recursively |
@@ -73,7 +74,7 @@ The `S3` menu in the menu bar holds the same commands, and the dry runs and prof
 
 `M-x s3-manager-get` downloads the marked objects, or the object at point, and `M-x s3-manager-get-recursive` downloads everything under the prefix at point. Both download even when another listing is in the other window, where `C` would copy server-side.
 
-`C`, `c`, `r` and the downloads act on the marked objects, or on the entry at
+`C`, `c`, `r`, `w` and the downloads act on the marked objects, or on the entry at
 point when nothing is marked — see [Marks](#marks).
 
 Also `M-x`: `s3-manager-switch-profile`, `s3-manager-get`,
@@ -111,7 +112,7 @@ stand in for each other:
 D   1.2 KiB 2026-09-01 17:40:06    notes.md
 ```
 
-`x` deletes what is flagged and looks at nothing else. `C`, `c`, `r` and the
+`x` deletes what is flagged and looks at nothing else. `C`, `c`, `r`, `w` and the
 downloads act on what is marked, or on the entry at point when nothing is —
 Dired's rule, so one key means both "act on these" and "act on this".
 

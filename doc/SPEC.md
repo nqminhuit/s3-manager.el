@@ -1065,8 +1065,9 @@ and preserved CRs *look* stripped.
 | `C` | `s3-manager-copy` | copy to the other window: Dired, or nothing there, → download; an S3 listing → server-side (§11.10) |
 | `c` | `s3-manager-copy-to` | copy to a prompted S3 location (§11.10) |
 | `r` / `R` | `s3-manager-rename` | rename, or move elsewhere in S3 (§11.10); `R` as in Dired |
+| `w` | `s3-manager-copy-uri` | put the `s3://` URI in the kill ring, one per line for marked objects; as in Dired |
 | `P` | `s3-manager-upload` | upload a local file, or a directory recursively (§11.8) |
-| `m` | `s3-manager-mark` | mark for `C`/`c`/`r` and the downloads, move down |
+| `m` | `s3-manager-mark` | mark for `C`/`c`/`r`/`w` and the downloads, move down |
 | `d` | `s3-manager-mark-delete` | flag for deletion, move down |
 | `u` | `s3-manager-unmark` | unmark, either kind, move down |
 | `U` | `s3-manager-unmark-all` | clear all marks, either kind |
@@ -1078,7 +1079,7 @@ and preserved CRs *look* stripped.
 | `S` | `tabulated-list-sort` | sort by the column at point |
 | `q` | `quit-window` | |
 
-`C`, `c`, `r` and the downloads read `s3-manager--marked-entries`: the marked objects, or the entry at point when nothing is marked. `x` reads the flags and only the flags. See §9.3.1 for why those are not the same set.
+`C`, `c`, `r`, `w` and the downloads read `s3-manager--marked-entries`: the marked objects, or the entry at point when nothing is marked. `x` reads the flags and only the flags. See §9.3.1 for why those are not the same set.
 
 Unbound, `M-x` only: `s3-manager-upload-dry-run`,
 `s3-manager-copy-dry-run`, `s3-manager-delete-recursive-dry-run`,
@@ -1089,7 +1090,7 @@ Unbound, `M-x` only: `s3-manager-upload-dry-run`,
 `s3-manager-list-profiles`,
 `s3-manager-view` (what `RET` dispatches to for a small object, §11.7).
 
-That is 32 interactive commands in all, `s3-manager` and `s3-manager-mode`
+That is 33 interactive commands in all, `s3-manager` and `s3-manager-mode`
 included — the surface §17 says a 1.0 would freeze.
 
 `RET` on an object **views** it; it does not download. A `RET` that silently
@@ -2108,7 +2109,7 @@ They are listed so that "covered" is never mistaken for "tried".
 | ~~0.5.0~~ | ~~General marks~~ | **Shipped** — §9.3, §9.3.1 |
 | 0.6.0 | Idle-based transfer watchdog, and the cleanup defects on the same code path; `s3-manager--check-cli` gets its caller | Partly — see §18.1.1; the current answer is no timeout at all |
 | 0.7.0 | Close the live verification debt | Yes — §16 already names every item; what is missing is having run them |
-| 1.0.0 | Stable public API | Partly — §10 names the 32 commands and the 14 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
+| 1.0.0 | Stable public API | Partly — §10 names the 33 commands and the 14 `defcustom`s are all in `s3-manager-core.el`, but no section yet names both as the frozen surface, and `s3-manager--` is private by convention only |
 | ~~post-1.0~~ | ~~Concurrent transfer queue~~ | **Shipped** — §9.3.2 |
 | post-1.0 | Metadata, versions, ACL | Partly — needs extra columns; `s3api head-object` is already used by the upload probe |
 

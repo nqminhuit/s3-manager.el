@@ -161,6 +161,7 @@ The result is %-quoted."
   ;; Dired's key too; defined first so hints and the menu name `r'.
   "R" #'s3-manager-rename
   "r" #'s3-manager-rename
+  "w" #'s3-manager-copy-uri
   "m" #'s3-manager-mark
   "d" #'s3-manager-mark-delete
   "u" #'s3-manager-unmark
@@ -215,6 +216,7 @@ The result is %-quoted."
     ["Copy to Other Window" s3-manager-copy]
     ["Copy to S3 Location…" s3-manager-copy-to]
     ["Rename or Move…" s3-manager-rename]
+    ["Copy S3 Address" s3-manager-copy-uri]
     "---"
     ["Delete Flagged" s3-manager-execute]
     ["Delete at Point" s3-manager-delete]
@@ -234,15 +236,19 @@ The result is %-quoted."
      ["List Profiles" s3-manager-list-profiles]
      ["Forget Cached Profiles" s3-manager-forget-profiles])))
 
+(defun s3-manager--row-uri (id)
+  "Return the s3:// URI of the bucket, prefix or object whose row id is ID."
+  (if (s3-manager-entry-p id)
+      (s3-manager--s3-uri (s3-manager-entry-key id))
+    (s3-manager--uri id "")))
+
 (defun s3-manager--eldoc-uri (&rest _)
   "Return the URI of the row at point when the row is wider than the window."
   (when-let* ((id (tabulated-list-get-id))
               (window (get-buffer-window))
               ((> (save-excursion (end-of-line) (current-column))
                   (window-width window))))
-    (if (s3-manager-entry-p id)
-        (s3-manager--s3-uri (s3-manager-entry-key id))
-      (s3-manager--uri id ""))))
+    (s3-manager--row-uri id)))
 
 ;; Eldoc only speaks after a command it knows; marks are left out, they have messages.
 (eldoc-add-command 's3-manager-beginning-of-listing)
@@ -1096,6 +1102,17 @@ id, and every command must refuse it."
     (user-error "Still loading"))
   (or (and (not s3-manager--rows-stale) (tabulated-list-get-id))
       (user-error "No S3 entry on this line")))
+
+(defun s3-manager-copy-uri ()
+  "Put the s3:// URIs of the marked objects in the kill ring, one per line.
+With nothing marked, take the object, prefix or bucket at point."
+  (interactive)
+  (s3-manager--ensure-s3-buffer)
+  (let ((uris (mapcar #'s3-manager--row-uri (s3-manager--marked-entries))))
+    (kill-new (string-join uris "\n"))
+    (if (cdr uris)
+        (message "S3: copied %d addresses" (length uris))
+      (message "S3: copied %s" (car uris)))))
 
 (provide 's3-manager-ui)
 
