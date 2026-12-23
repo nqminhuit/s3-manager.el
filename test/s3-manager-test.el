@@ -1284,25 +1284,31 @@ cache, and re-reads every listing of that profile but no other."
 
 (ert-deftest s3-manager-test-operation-that-ignores-sigint-is-killed-after-the-grace ()
   "A CLI that ignores SIGINT is killed once the grace period has passed."
-  (let ((script (make-temp-file "s3-stubborn" nil ".sh"
-                                "#!/bin/sh\ntrap '' INT\nexec sleep 30\n"))
-        (cancelled nil))
+  (let* ((script (make-temp-file "s3-stubborn" nil ".sh"))
+         (ready (concat script ".ready"))
+         (cancelled nil))
     (unwind-protect
-        (with-temp-buffer
-          (s3-manager-mode)
-          (setq s3-manager--profile "production" s3-manager--bucket "media")
+        (progn
+          ;; The stub writes READY only after ignoring SIGINT: a cancel before
+          ;; that would kill it with the default action and prove nothing.
+          (write-region (format "#!/bin/sh\ntrap '' INT\n: > %s\nexec sleep 30\n" ready)
+                        nil script nil 'silent)
           (set-file-modes script #o700)
-          (let ((s3-manager-aws-program script))
-            (cl-letf (((symbol-value 's3-manager--interrupt-grace) 0.2)
-                      ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
-                      ((symbol-function 's3-manager--reload) #'ignore)
-                      ((symbol-function 'message) #'ignore))
-              (let ((proc (s3-manager-test--start-operation
-                           #'ignore #'ignore (lambda () (setq cancelled t)))))
-                (should (s3-manager-test--wait (lambda () (process-live-p proc)) 2))
-                (s3-manager-cancel)
-                (should (s3-manager-test--wait (lambda () cancelled) 5))
-                (should-not (process-live-p proc))))))
+          (with-temp-buffer
+            (s3-manager-mode)
+            (setq s3-manager--profile "production" s3-manager--bucket "media")
+            (let ((s3-manager-aws-program script))
+              (cl-letf (((symbol-value 's3-manager--interrupt-grace) 0.2)
+                        ((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                        ((symbol-function 's3-manager--reload) #'ignore)
+                        ((symbol-function 'message) #'ignore))
+                (let ((proc (s3-manager-test--start-operation
+                             #'ignore #'ignore (lambda () (setq cancelled t)))))
+                  (should (s3-manager-test--wait (lambda () (file-exists-p ready)) 5))
+                  (s3-manager-cancel)
+                  (should (s3-manager-test--wait (lambda () cancelled) 5))
+                  (should-not (process-live-p proc)))))))
+      (ignore-errors (delete-file ready))
       (delete-file script))))
 
 (ert-deftest s3-manager-test-killing-a-listing-asks-only-with-a-transfer-running ()
