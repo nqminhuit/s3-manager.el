@@ -28,8 +28,9 @@
 
 ;;;; Viewing
 
-(defvar-local s3-manager--view-file nil
-  "Local copy this buffer is displaying, deleted when the buffer dies.")
+(defvar-local s3-manager--view-directory nil
+  "Directory of the copy shown here, deleted when the buffer dies.
+Set only to one that `s3-manager--view-destination' created.")
 
 (defvar s3-manager--view-pending nil
   "View directories not yet handed to a buffer that will clean them up.
@@ -53,9 +54,11 @@ package behaved as though it had cleaned up."
               directory s3-manager--error-buffer))))
 
 (defun s3-manager--view-discard (directory)
-  "Delete a pending view DIRECTORY and forget it."
-  (setq s3-manager--view-pending (delete directory s3-manager--view-pending))
-  (s3-manager--discard-directory directory))
+  "Delete DIRECTORY and forget it, if it is a pending view directory.
+Any other is left alone: a path that escaped may name $HOME's parent."
+  (when (member directory s3-manager--view-pending)
+    (setq s3-manager--view-pending (delete directory s3-manager--view-pending))
+    (s3-manager--discard-directory directory)))
 
 (defun s3-manager--view-discard-all ()
   "Delete every view directory still awaiting a buffer.
@@ -78,10 +81,10 @@ different prefixes cannot collide."
 
 (defun s3-manager--view-cleanup ()
   "Delete the local copy behind the current buffer."
-  (when s3-manager--view-file
+  (when s3-manager--view-directory
     ;; The whole directory, so an auto-save or backup file landing beside the
     ;; copy cannot keep it alive.  It holds nothing else.
-    (s3-manager--view-discard (file-name-directory s3-manager--view-file))))
+    (s3-manager--discard-directory s3-manager--view-directory)))
 
 (defun s3-manager--display-view (file uri &optional listing key)
   "Show FILE, a local copy of URI, in a read-only buffer.
@@ -97,10 +100,12 @@ left it, the copy is only announced."
                (large-file-warning-threshold nil))
            (find-file-noselect file))))
     (with-current-buffer buffer
-      (setq s3-manager--view-file file)
       ;; This buffer now owns the directory; drop it from the pending set.
-      (setq s3-manager--view-pending
-            (delete (file-name-directory file) s3-manager--view-pending))
+      (let ((directory (file-name-directory file)))
+        (when (member directory s3-manager--view-pending)
+          (setq s3-manager--view-directory directory
+                s3-manager--view-pending
+                (delete directory s3-manager--view-pending))))
       (setq-local header-line-format
                   (format " %s  (read-only copy)"
                           (s3-manager--quote-percent uri)))
