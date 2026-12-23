@@ -9,6 +9,7 @@
 #   FAKE_AWS_STDERR   text written to stderr   (printf %b)
 #   FAKE_AWS_EXIT     exit code                (default 0)
 #   FAKE_AWS_DELAY    seconds to sleep before exiting (default 0)
+#   FAKE_AWS_CLOSE_STDERR  close stderr after writing it, before any linger
 #
 # Arguments are echoed to FAKE_AWS_ARGV_FILE when set, so argv construction can
 # be asserted against a real subprocess invocation.
@@ -56,6 +57,9 @@ done
 [ -n "$FAKE_AWS_DELAY" ] && sleep "$FAKE_AWS_DELAY"
 [ -n "$FAKE_AWS_STDOUT" ] && printf '%b' "$FAKE_AWS_STDOUT"
 [ -n "$FAKE_AWS_STDERR" ] && printf '%b' "$FAKE_AWS_STDERR" >&2
+
+# Close stderr once it is written, so its pipe ends while the process lives on.
+[ -n "$FAKE_AWS_CLOSE_STDERR" ] && exec 2>&-
 
 # Stay alive after writing, so a test can observe transient state -- progress
 # in the mode line, say -- that completion would otherwise clear immediately.

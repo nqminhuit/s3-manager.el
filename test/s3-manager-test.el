@@ -46,6 +46,37 @@
     (insert (s3-manager-test--fixture name))
     (s3-manager--parse-json (current-buffer))))
 
+(defun s3-manager-test--render (response &optional append)
+  "Render a `list-objects-v2' RESPONSE into the current buffer.
+With APPEND, add to what is already shown instead of replacing it."
+  (s3-manager--render-pages
+   (list (s3-manager--entries-from-listing response s3-manager--prefix))
+   (alist-get 'NextContinuationToken response)
+   append))
+
+(defun s3-manager-test--flagged-keys ()
+  "Return the S3 keys flagged for deletion, in listing order."
+  (mapcar #'s3-manager-entry-key
+          (s3-manager--entries-marked s3-manager--delete-char)))
+
+(cl-defmacro s3-manager-test--with-scratch-directory ((var prefix) &rest body)
+  "Bind VAR to a new temporary directory named from PREFIX; delete it after BODY."
+  (declare (indent 1))
+  `(let ((,var (file-name-as-directory (make-temp-file ,prefix t))))
+     (unwind-protect (progn ,@body)
+       (delete-directory ,var t))))
+
+(defun s3-manager-test--refuse-prompt (orig &rest args)
+  "Signal instead of waiting for input, which batch Emacs would block on."
+  (if noninteractive
+      (error "Unstubbed prompt in a test: %s" (car args))
+    (apply orig args)))
+
+(dolist (prompt '(yes-or-no-p y-or-n-p read-from-minibuffer read-string
+                  completing-read read-file-name read-directory-name
+                  read-multiple-choice))
+  (advice-add prompt :around #'s3-manager-test--refuse-prompt))
+
 (defun s3-manager-test--argv-records (file)
   "Return the COMPLETE argument vectors the test double recorded in FILE.
 One list per invocation, in order.  Commands that trigger a follow-up
@@ -485,6 +516,31 @@ nil rather than as a sentinel."
     (should-not (string-match-p "deadbeef1234" masked))
     (should-not (string-match-p "abc\\.def" masked))))
 
+(ert-deftest s3-manager-test-redact-credential-scope ()
+  (let ((masked (s3-manager--redact
+                 (concat "GET /b?X-Amz-Credential=ZZKEY%2F20261223%2Fus-east-1"
+                         "&X-Amz-Date=20261223T000000Z failed"))))
+    (should-not (string-match-p "ZZKEY" masked))
+    (should-not (string-match-p "us-east-1" masked))
+    (should (string-match-p "GET /b\\?X-Amz-Credential=\\*\\*\\*&X-Amz-Date="
+                            masked))
+    (should (string-match-p " failed\\'" masked))))
+
+(ert-deftest s3-manager-test-redact-secret-access-key ()
+  (dolist (line '("aws_secret_access_key = wJalrXUtnFEMIK7MDENG"
+                  "secret_access_key: wJalrXUtnFEMIK7MDENG"))
+    (let ((masked (s3-manager--redact (concat line " in use"))))
+      (should-not (string-match-p "wJalrXUtnFEMIK7MDENG" masked))
+      (should (string-match-p " in use\\'" masked))
+      (should (string-match-p "secret_access_key[[:space:]]*[=:][[:space:]]*\\*\\*\\*"
+                              masked)))))
+
+(ert-deftest s3-manager-test-redact-session-token-variable ()
+  (let ((masked (s3-manager--redact
+                 "export AWS_SESSION_TOKEN=FQoGZXIvYXdzEXAMPLE then retry")))
+    (should-not (string-match-p "FQoGZXIvYXdzEXAMPLE" masked))
+    (should (equal "export AWS_SESSION_TOKEN=*** then retry" masked))))
+
 (ert-deftest s3-manager-test-redact-handles-nil ()
   (should (null (s3-manager--redact nil))))
 
@@ -519,6 +575,24 @@ nil rather than as a sentinel."
     (let ((text (s3-manager-test--error-text)))
       (should (string-match-p "refused" text))
       (should-not (string-match-p "s3-manager bug" text)))))
+
+(ert-deftest s3-manager-test-redacted-stderr-reaches-the-error-report ()
+  "The stderr the transport hands on is masked, and so is the saved report."
+  (let ((result 'pending))
+    (s3-manager-test--with-fake-aws
+        (:stderr "AWS_SESSION_TOKEN=FQoGZXIvYXdzEXAMPLE\\nnope\\n" :exit 255)
+      (s3-manager-test--collect result
+        (s3-manager--aws-async '("s3api" "list-buckets")
+                               :on-success (lambda (p) (setq result (list :ok p)))
+                               :on-error (lambda (e) (setq result (list :err e))))))
+    (let ((err (cadr result)))
+      (should-not (string-match-p "FQoGZXIvYXdzEXAMPLE" (nth 3 err)))
+      (s3-manager-test--with-fresh-error-buffer
+        (s3-manager--record-error err "list buckets")
+        (let ((text (s3-manager-test--error-text)))
+          (should-not (string-match-p "FQoGZXIvYXdzEXAMPLE" text))
+          (should (string-match-p "AWS_SESSION_TOKEN=\\*\\*\\*" text))
+          (should (string-match-p "nope" text)))))))
 
 (ert-deftest s3-manager-test-summarize-s3api-error ()
   "The useful line names the service error code and the operation."
@@ -896,6 +970,31 @@ means losing the last one the CLI ever emits."
                                :on-success (lambda (p) (setq result (list :ok p)))
                                :on-error (lambda (e) (setq result (list :err e))))))
     (should (member "Completed 2 of 2" segments))))
+
+(ert-deftest s3-manager-test-progress-joins-a-line-split-across-chunks ()
+  "A progress line cut mid-text is reported whole once its rest arrives."
+  (with-temp-buffer
+    (let* ((reported nil)
+           (filter (s3-manager--make-progress-filter
+                    (lambda (segment) (push segment reported))
+                    (current-buffer) 0)))
+      (funcall filter nil "Completed 1 of 2\rComp")
+      (funcall filter nil "leted 2 of 2\rdownload: done\n")
+      ;; Only the last segment of each chunk is reported: the rest of the
+      ;; split line arrives whole and is what gets reported.
+      (should (equal (nreverse reported) '("Comp" "download: done"))))))
+
+(ert-deftest s3-manager-test-progress-joins-a-update-split-at-its-delimiter ()
+  "A chunk ending exactly on a carriage return delimits the segment before it."
+  (with-temp-buffer
+    (let* ((reported nil)
+           (filter (s3-manager--make-progress-filter
+                    (lambda (segment) (push segment reported))
+                    (current-buffer) 0)))
+      (funcall filter nil "Completed 1 of 2")
+      (funcall filter nil "\rCompleted 2 of 2\r")
+      (should (equal (nreverse reported)
+                     '("Completed 1 of 2" "Completed 2 of 2"))))))
 
 (ert-deftest s3-manager-test-progress-text-is-not-stored ()
   "Progress goes to the callback and nowhere else: ON-SUCCESS sees no output."
@@ -1544,6 +1643,37 @@ status stuck at \"starting\", for the life of the buffer."
     (should (null fired))
     (should (= before (length (s3-manager-test--scratch-buffers))))))
 
+(ert-deftest s3-manager-test-transport-cancel-after-exit-runs-no-callbacks ()
+  "Cancelling after the process exited, but before its sentinel ran, runs nothing.
+Its stderr ends first, so the only pending event is the process's own
+sentinel, which carries the callbacks.  Nothing else checks the generation
+here, since none was given: the cancel alone must stop them."
+  (let ((before (length (s3-manager-test--scratch-buffers)))
+        (fired nil)
+        (process-environment (cons "FAKE_AWS_CLOSE_STDERR=1" process-environment)))
+    (with-temp-buffer
+      (s3-manager-test--with-fake-aws
+          (:stdout "{}" :stderr "late\\n" :exit 1 :linger "0.5")
+        (s3-manager--aws-async
+         (s3-manager--s3api-args "list-objects-v2" '((Bucket . "example")))
+         :buffer (current-buffer)
+         :register t
+         :on-success (lambda (_) (setq fired 'success))
+         :on-error (lambda (_) (setq fired 'error)))
+        (let* ((proc s3-manager--process)
+               (errproc (process-get proc 's3-stderr-process)))
+          (should (s3-manager-test--wait (lambda () (not (process-live-p errproc)))))
+          (should (process-live-p proc))
+          ;; Poll the status without letting Emacs run events, so the exit is
+          ;; seen but its sentinel is not yet delivered.
+          (let ((end (+ (float-time) 5)))
+            (while (and (process-live-p proc) (< (float-time) end))))
+          (should-not (process-live-p proc))
+          (s3-manager--cancel)
+          (s3-manager-test--wait #'ignore 0.5))))
+    (should (null fired))
+    (should (= before (length (s3-manager-test--scratch-buffers))))))
+
 (ert-deftest s3-manager-test-transport-stale-generation-is-dropped ()
   "A response for a superseded request changes nothing."
   (let ((fired nil))
@@ -1697,42 +1827,50 @@ the background."
 
 ;;;; Offline validation against the real AWS CLI
 
-(ert-deftest s3-manager-test-argv-is-accepted-by-the-real-cli ()
-  "The CLI parses our service arguments without any network access.
-
-`--generate-cli-skeleton' runs the real argument parser and exits 0
-without contacting anything, so a flag that does not exist on a
-subcommand fails here rather than in production.
-
-The pagination flags are excluded deliberately.  `--max-items',
-`--page-size' and `--starting-token' are client-side options that
-botocore turns into a `PaginationConfig' entry, which the skeleton
-generator rejects with exit 252:
-
-    Unknown parameter in input: \"PaginationConfig\"
-
-So this technique validates the service-level arguments only.  Verified
-that it still catches real mistakes: an invented flag exits 252 here."
-  :tags '(cli)
-  (skip-unless (executable-find "aws"))
+(defun s3-manager-test--skeleton-status (argv)
+  "Return the exit status of the real CLI parsing ARGV with no network access."
   (let ((s3-manager-endpoint-url nil)
         (s3-manager-endpoint-alist nil))
-    (should (= 0 (apply #'call-process "aws" nil nil nil
-                        (append (s3-manager--base-args nil)
-                                '("s3api" "list-objects-v2"
-                                  "--bucket" "example"
-                                  "--prefix" "p/"
-                                  "--delimiter" "/"
-                                  "--output" "json"
-                                  "--generate-cli-skeleton" "output")))))
-    ;; Guard the guard: prove the technique would fail on a bad flag.
-    (should-not
-     (= 0 (apply #'call-process "aws" nil nil nil
-                 (append (s3-manager--base-args nil)
-                         '("s3api" "list-objects-v2"
-                           "--bucket" "example"
-                           "--no-such-flag" "x"
-                           "--generate-cli-skeleton" "output")))))))
+    (apply #'call-process "aws" nil nil nil
+           (append (s3-manager--base-args nil)
+                   argv
+                   '("--generate-cli-skeleton" "output")))))
+
+(ert-deftest s3-manager-test-argv-is-accepted-by-the-real-cli ()
+  "The CLI parses the package's own service arguments without network access.
+
+`--generate-cli-skeleton' runs the real argument parser and exits 0
+without contacting anything, so a parameter the service does not have
+fails here rather than in production.  The builders are the ones the
+package calls, so the vectors checked are the ones it sends.
+
+The pagination flags are excluded deliberately: botocore turns
+`--max-items' and friends into a `PaginationConfig' entry, which the
+skeleton generator rejects with exit 252.  The listing's own
+`--no-paginate' is not one of them."
+  :tags '(cli)
+  (skip-unless (executable-find "aws"))
+  (dolist (case '(("p/" . nil) ("p/" . "tok") ("" . nil) ("" . "tok")))
+    (with-temp-buffer
+      (setq s3-manager--bucket "example"
+            s3-manager--prefix (car case))
+      (should (= 0 (s3-manager-test--skeleton-status
+                    (s3-manager--list-objects-args (cdr case)))))))
+  (should (= 0 (s3-manager-test--skeleton-status
+                (s3-manager--head-object-args "example" "p/a.txt"))))
+  (should (= 0 (s3-manager-test--skeleton-status
+                (s3-manager--delete-args "example" '("a.txt" "-foo")))))
+  (should (= 0 (s3-manager-test--skeleton-status
+                (s3-manager--s3api-args "put-object"
+                                        '((Bucket . "example") (Key . "p/"))))))
+  (should (= 0 (s3-manager-test--skeleton-status
+                (s3-manager--s3api-args "delete-object"
+                                        '((Bucket . "example") (Key . "p/"))))))
+  ;; Guard the guard: an invented parameter name in the JSON must fail.
+  (should-not (= 0 (s3-manager-test--skeleton-status
+                    (s3-manager--s3api-args
+                     "head-object"
+                     '((Bucket . "example") (Key . "p/") (NoSuchParam . "x")))))))
 
 
 (ert-deftest s3-manager-test-cli-takes-dash-and-file-keys-in-json ()
@@ -1770,6 +1908,37 @@ Only `--generate-cli-skeleton' runs, so no endpoint or credentials are used."
                  (lambda () (not (eq result 'pending))))))
       (should (equal result '("default" "production" "minio")))
       (should (equal s3-manager--profiles '("default" "production" "minio"))))))
+
+(ert-deftest s3-manager-test-list-profiles-names-the-profiles ()
+  (s3-manager-test--with-clean-profiles
+    (let ((messages nil)
+          (s3-manager--cli-version nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages))))
+        (s3-manager-test--with-fake-aws (:stdout "default\\nproduction\\n")
+          (s3-manager-list-profiles)
+          (should (s3-manager-test--wait
+                   (lambda ()
+                     (seq-find (lambda (m) (string-prefix-p "S3 profiles" m))
+                               messages))))))
+      (should (member "S3 profiles: default, production" messages)))))
+
+(ert-deftest s3-manager-test-list-profiles-says-when-there-are-none ()
+  (s3-manager-test--with-clean-profiles
+    (let ((messages nil)
+          (s3-manager--cli-version nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages))))
+        (s3-manager-test--with-fake-aws (:stdout "")
+          (s3-manager-list-profiles)
+          (should (s3-manager-test--wait
+                   (lambda ()
+                     (seq-find (lambda (m) (string-match-p "no AWS profiles" m))
+                               messages))))))
+      (should-not (seq-find (lambda (m) (string-prefix-p "S3 profiles" m))
+                            messages)))))
 
 (ert-deftest s3-manager-test-profiles-uses-no-profile-flag ()
   "Discovery must not pass --profile: it is what discovers them."
@@ -2499,20 +2668,20 @@ this silently."
 
 (ert-deftest s3-manager-test-list-objects-argv ()
   "The prefix is omitted at the root, and both paging flags are equal."
-  (with-temp-buffer
-    (s3-manager-mode)
-    (setq s3-manager--bucket "media"
-          s3-manager--prefix ""
-          s3-manager-page-size 1000)
-    (let ((argv (s3-manager--list-objects-args)))
-      (should (equal (seq-take argv 2) '("s3api" "list-objects-v2")))
-      (should (equal (s3-manager-test--parameters argv)
-                     '((Bucket . "media") (Delimiter . "/") (MaxKeys . 1000))))
-      (should (equal (last argv 3) '("--no-paginate" "--output" "json"))))
-    (setq s3-manager--prefix "videos/2026/")
-    (should (equal (s3-manager-test--parameters (s3-manager--list-objects-args))
-                   '((Bucket . "media") (Prefix . "videos/2026/")
-                     (Delimiter . "/") (MaxKeys . 1000))))))
+  (let ((s3-manager-page-size 1000))
+    (with-temp-buffer
+      (s3-manager-mode)
+      (setq s3-manager--bucket "media"
+            s3-manager--prefix "")
+      (let ((argv (s3-manager--list-objects-args)))
+	(should (equal (seq-take argv 2) '("s3api" "list-objects-v2")))
+	(should (equal (s3-manager-test--parameters argv)
+                       '((Bucket . "media") (Delimiter . "/") (MaxKeys . 1000))))
+	(should (equal (last argv 3) '("--no-paginate" "--output" "json"))))
+      (setq s3-manager--prefix "videos/2026/")
+      (should (equal (s3-manager-test--parameters (s3-manager--list-objects-args))
+                     '((Bucket . "media") (Prefix . "videos/2026/")
+                       (Delimiter . "/") (MaxKeys . 1000)))))))
 
 (ert-deftest s3-manager-test-listing-never-uses-max-items ()
   "`--max-items' drops CommonPrefixes from a truncated listing.
@@ -2521,19 +2690,19 @@ It counts only the primary result key, so a listing cut by it reports
 zero prefixes and resuming never recovers them: every directory
 disappears.  The raw API is used instead, where MaxKeys covers objects
 and prefixes together."
-  (with-temp-buffer
-    (s3-manager-mode)
-    (setq s3-manager--bucket "media"
-          s3-manager--prefix ""
-          s3-manager-page-size 250)
-    (let* ((args (s3-manager--list-objects-args "TOK"))
-           (params (s3-manager-test--parameters args)))
-      (should-not (member "--max-items" args))
-      (should-not (member "--page-size" args))
-      (should-not (member "--starting-token" args))
-      (should (member "--no-paginate" args))
-      (should (equal (alist-get 'MaxKeys params) 250))
-      (should (equal (alist-get 'ContinuationToken params) "TOK")))))
+  (let ((s3-manager-page-size 250))
+    (with-temp-buffer
+      (s3-manager-mode)
+      (setq s3-manager--bucket "media"
+            s3-manager--prefix "")
+      (let* ((args (s3-manager--list-objects-args "TOK"))
+             (params (s3-manager-test--parameters args)))
+	(should-not (member "--max-items" args))
+	(should-not (member "--page-size" args))
+	(should-not (member "--starting-token" args))
+	(should (member "--no-paginate" args))
+	(should (equal (alist-get 'MaxKeys params) 250))
+	(should (equal (alist-get 'ContinuationToken params) "TOK"))))))
 
 (ert-deftest s3-manager-test-truncated-listing-is-flagged ()
   (with-temp-buffer
@@ -2541,7 +2710,7 @@ and prefixes together."
     (setq s3-manager--bucket "media" s3-manager--prefix "")
     (setq tabulated-list-format s3-manager--object-list-format)
     (tabulated-list-init-header)
-    (s3-manager--render-objects
+    (s3-manager-test--render
      (s3-manager-test--json "list-objects-truncated.json"))
     (should s3-manager--next-token)
     (should (string-match-p "for more" (s3-manager-test--header)))))
@@ -2916,18 +3085,18 @@ and no Emacs file browser behaves that way."
 ;;;; Pagination
 
 (ert-deftest s3-manager-test-continuation-token-argv ()
-  (with-temp-buffer
-    (s3-manager-mode)
-    (setq s3-manager--bucket "media" s3-manager--prefix ""
-          s3-manager-page-size 1000)
-    (let ((params (s3-manager-test--parameters
-                   (s3-manager--list-objects-args "TOKEN123"))))
-      (should (equal (alist-get 'ContinuationToken params) "TOKEN123"))
-      (should (equal (alist-get 'MaxKeys params) 1000)))
-    ;; Absent when there is nothing to resume from.
-    (should-not (alist-get 'ContinuationToken
-                           (s3-manager-test--parameters
-                            (s3-manager--list-objects-args))))))
+  (let ((s3-manager-page-size 1000))
+    (with-temp-buffer
+      (s3-manager-mode)
+      (setq s3-manager--bucket "media" s3-manager--prefix "")
+      (let ((params (s3-manager-test--parameters
+                     (s3-manager--list-objects-args "TOKEN123"))))
+	(should (equal (alist-get 'ContinuationToken params) "TOKEN123"))
+	(should (equal (alist-get 'MaxKeys params) 1000)))
+      ;; Absent when there is nothing to resume from.
+      (should-not (alist-get 'ContinuationToken
+                             (s3-manager-test--parameters
+                              (s3-manager--list-objects-args)))))))
 
 (ert-deftest s3-manager-test-render-truncated-caches-the-token ()
   "A partly-loaded prefix resumes rather than restarting."
@@ -2938,7 +3107,7 @@ and no Emacs file browser behaves that way."
             s3-manager--prefix "")
       (setq tabulated-list-format s3-manager--object-list-format)
       (tabulated-list-init-header)
-      (s3-manager--render-objects
+      (s3-manager-test--render
        (s3-manager-test--json "list-objects-truncated.json"))
       (let ((page (s3-manager--cache-get (s3-manager--cache-key))))
         (should page)
@@ -2963,12 +3132,12 @@ and no Emacs file browser behaves that way."
       (setq tabulated-list-format s3-manager--object-list-format)
       (tabulated-list-init-header)
       ;; First page, truncated.
-      (s3-manager--render-objects
+      (s3-manager-test--render
        (s3-manager-test--json "list-objects-truncated.json"))
       (should (= 1 (length s3-manager--entries)))
       (should s3-manager--next-token)
       ;; Second page, complete.
-      (s3-manager--render-objects
+      (s3-manager-test--render
        (s3-manager-test--json "list-objects-root.json") t)
       (should (= 4 (length s3-manager--entries)))
       (should (null s3-manager--next-token))
@@ -2987,7 +3156,7 @@ and no Emacs file browser behaves that way."
                   s3-manager--prefix "")
             (setq tabulated-list-format s3-manager--object-list-format)
             (tabulated-list-init-header)
-            (s3-manager--render-objects
+            (s3-manager-test--render
              (s3-manager-test--json "list-objects-truncated.json"))
             (let ((token s3-manager--next-token))
               (s3-manager-test--with-fake-aws
@@ -3060,7 +3229,7 @@ and no Emacs file browser behaves that way."
      (setq tabulated-list-format s3-manager--object-list-format)
      (tabulated-list-init-header)
      (let ((s3-manager--cache (make-hash-table :test #'equal)))
-       (s3-manager--render-objects
+       (s3-manager-test--render
         (s3-manager-test--json "list-objects-root.json")))
      ,@body))
 
@@ -3206,24 +3375,41 @@ Three commands build this vector -- `s3-manager-get',
 `s3-manager-get-recursive' and `s3-manager-view' -- and the point of a
 single builder is that showing the user a command cannot describe
 something other than what runs."
-  (let ((argv-file (make-temp-file "s3-view-argv")))
+  (let ((argv-file (make-temp-file "s3-view-argv"))
+        (view-buffer nil)
+        (s3-manager--view-pending nil))
     (unwind-protect
         (s3-manager-test--in-object-buffer
           (s3-manager-test--goto-object)
-          (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
-            (s3-manager-view)
-            (s3-manager-test--wait-for-argv argv-file 1))
+          ;; The view takes over only the window that still shows the listing.
+          (set-window-buffer (selected-window) (current-buffer))
+          (cl-letf* (((symbol-function 'pop-to-buffer-same-window)
+                      (lambda (buffer &rest _) (setq view-buffer buffer)))
+                     ((symbol-function 'message) #'ignore)
+                     (original (symbol-function 's3-manager--transfer))
+                     ((symbol-function 's3-manager--transfer)
+                      (lambda (args description &optional on-done on-failure on-cancel)
+                        ;; The real CLI would have written the object here.
+                        (write-region "hello from s3\n" nil (nth 3 args) nil 'silent)
+                        (funcall original args description on-done on-failure on-cancel))))
+            (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+              (s3-manager-view)
+              (s3-manager-test--wait-for-argv argv-file 1)
+              (should (s3-manager-test--wait (lambda () (buffer-live-p view-buffer))))))
           (let* ((argv (car (s3-manager-test--argv-records argv-file)))
                  (tail (seq-drop argv 4)))   ; past the four base args
             ;; The destination is a temporary file, so compare around it.
             (should (equal (seq-take tail 3) '("s3" "cp" "s3://media/README.md")))
             (should (equal (seq-drop tail 4) '("--progress-frequency" "1")))))
+      (when (buffer-live-p view-buffer) (kill-buffer view-buffer))
+      (s3-manager--view-discard-all)
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-get-argv ()
   "Downloading uses `s3 cp', which does multipart and reports progress."
-  (let ((argv-file (make-temp-file "s3-get-argv"))
-        (destination (expand-file-name "README.md" (make-temp-file "s3dl" t))))
+  (let* ((argv-file (make-temp-file "s3-get-argv"))
+         (directory (file-name-as-directory (make-temp-file "s3dl" t)))
+         (destination (expand-file-name "README.md" directory)))
     (unwind-protect
         (s3-manager-test--in-object-buffer
           (s3-manager-test--goto-object)
@@ -3244,11 +3430,12 @@ something other than what runs."
             ;; Both of these suppress the progress output the mode line needs.
             (should-not (member "--quiet" argv))
             (should-not (member "--only-show-errors" argv))))
-      (delete-file argv-file))))
+      (delete-file argv-file)
+      (delete-directory directory t))))
 
 (ert-deftest s3-manager-test-get-recursive-argv ()
-  (let ((argv-file (make-temp-file "s3-getr-argv"))
-        (destination (file-name-as-directory (make-temp-file "s3dlr" t))))
+  (let* ((argv-file (make-temp-file "s3-getr-argv"))
+         (destination (file-name-as-directory (make-temp-file "s3dlr" t))))
     (unwind-protect
         (s3-manager-test--in-object-buffer
           (s3-manager-test--goto-directory)
@@ -3266,7 +3453,8 @@ something other than what runs."
                                  "--no-cli-pager" "--no-cli-auto-prompt"
                                  "s3" "cp" "s3://media/images/" destination
                                  "--recursive" "--progress-frequency" "1")))))
-      (delete-file argv-file))))
+      (delete-file argv-file)
+      (delete-directory destination t))))
 
 (ert-deftest s3-manager-test-get-recursive-default-stays-inside-the-download-directory ()
   "Whatever a prefix is called, the default offered lands directly inside
@@ -3358,28 +3546,30 @@ when the object is named ~root."
                         (insert-file-contents argv-file)
                         (split-string (buffer-string) "\n" t))))
             (should (member (expand-file-name "README.md" directory) argv))))
-      (delete-file argv-file))))
+      (delete-file argv-file)
+      (delete-directory directory t))))
 
 (ert-deftest s3-manager-test-transfer-is-not-cancellable-by-navigation ()
   "Pressing `^' must not abort a multi-gigabyte download.
 
 A transfer is deliberately not registered in `s3-manager--process', so
 `s3-manager--cancel' -- which every navigation runs -- cannot reach it."
-  (let ((destination (expand-file-name "x" (make-temp-file "s3dl" t))))
-    (s3-manager-test--in-object-buffer
-      (s3-manager-test--goto-object)
-      (cl-letf (((symbol-function 'read-file-name)
-                 (lambda (&rest _) destination)))
-        (s3-manager-test--with-fake-aws (:stdout "" :delay "1")
-          (s3-manager-get)
-          (should s3-manager--operations)
-          ;; The slot the canceller consults stays empty.
-          (should (null s3-manager--process))
-          (s3-manager--cancel)
-          (should (s3-manager-test--wait
-                   (lambda () (null s3-manager--operations))))
-          ;; It ran to completion despite the cancel.
-          (should (null s3-manager--transfer-status)))))))
+  (s3-manager-test--with-scratch-directory (directory "s3dl")
+    (let ((destination (expand-file-name "x" directory)))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-object)
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) destination)))
+          (s3-manager-test--with-fake-aws (:stdout "" :delay "1")
+            (s3-manager-get)
+            (should s3-manager--operations)
+            ;; The slot the canceller consults stays empty.
+            (should (null s3-manager--process))
+            (s3-manager--cancel)
+            (should (s3-manager-test--wait
+                     (lambda () (null s3-manager--operations))))
+            ;; It ran to completion despite the cancel.
+            (should (null s3-manager--transfer-status))))))))
 
 (ert-deftest s3-manager-test-transfer-outlives-the-listing-timeout ()
   "A transfer must not be killed for being large.
@@ -3390,43 +3580,45 @@ running longer than it was deleted mid-flight and reported as
 `s3-manager-timeout-error' -- while the CLI was alive and still writing
 progress.  Here the listing timeout is one second and the transfer takes
 three."
-  (let ((destination (expand-file-name "x" (make-temp-file "s3dl" t)))
-        (reported nil))
-    (s3-manager-test--in-object-buffer
-      (s3-manager-test--goto-object)
-      (cl-letf (((symbol-function 'read-file-name)
-                 (lambda (&rest _) destination))
-                ((symbol-function 's3-manager--report-error)
-                 (lambda (err &rest _) (push (car err) reported))))
-        (s3-manager-test--with-fake-aws (:stdout "" :delay "3")
-          (let ((s3-manager-timeout 1)
-                (s3-manager-transfer-timeout nil))
-            (s3-manager-get)
-            (should (s3-manager-test--wait
-                     (lambda () (null s3-manager--operations))
-                     10)))))
-      (should (null reported))
-      (should (null s3-manager--transfer-status)))))
+  (s3-manager-test--with-scratch-directory (directory "s3dl")
+    (let ((destination (expand-file-name "x" directory))
+          (reported nil))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-object)
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) destination))
+                  ((symbol-function 's3-manager--report-error)
+                   (lambda (err &rest _) (push (car err) reported))))
+          (s3-manager-test--with-fake-aws (:stdout "" :delay "3")
+            (let ((s3-manager-timeout 1)
+                  (s3-manager-transfer-timeout nil))
+              (s3-manager-get)
+              (should (s3-manager-test--wait
+                       (lambda () (null s3-manager--operations))
+                       10)))))
+        (should (null reported))
+        (should (null s3-manager--transfer-status))))))
 
 (ert-deftest s3-manager-test-transfer-timeout-is-honoured-when-set ()
   "Setting `s3-manager-transfer-timeout' must still bound a transfer.
 The default is nil, but nil must be a choice rather than the only
 behaviour -- otherwise the fix above is indistinguishable from deleting
 the timeout code."
-  (let ((destination (expand-file-name "x" (make-temp-file "s3dl" t)))
-        (reported nil))
-    (s3-manager-test--in-object-buffer
-      (s3-manager-test--goto-object)
-      (cl-letf (((symbol-function 'read-file-name)
-                 (lambda (&rest _) destination))
-                ((symbol-function 's3-manager--report-error)
-                 (lambda (err &rest _) (push (car err) reported))))
-        (s3-manager-test--with-fake-aws (:stdout "" :delay "3")
-          (let ((s3-manager-transfer-timeout 1))
-            (s3-manager-get)
-            (should (s3-manager-test--wait
-                     (lambda () reported) 10)))))
-      (should (equal reported '(s3-manager-timeout-error))))))
+  (s3-manager-test--with-scratch-directory (directory "s3dl")
+    (let ((destination (expand-file-name "x" directory))
+          (reported nil))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-object)
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) destination))
+                  ((symbol-function 's3-manager--report-error)
+                   (lambda (err &rest _) (push (car err) reported))))
+          (s3-manager-test--with-fake-aws (:stdout "" :delay "3")
+            (let ((s3-manager-transfer-timeout 1))
+              (s3-manager-get)
+              (should (s3-manager-test--wait
+                       (lambda () reported) 10)))))
+        (should (equal reported '(s3-manager-timeout-error)))))))
 
 (ert-deftest s3-manager-test-listings-still-time-out ()
   "The transfer fix must not disable the timeout everywhere.
@@ -3447,62 +3639,65 @@ releases it."
         (should (equal reported '(s3-manager-timeout-error)))))))
 
 (ert-deftest s3-manager-test-transfer-progress-reaches-the-mode-line ()
-  (let ((destination (expand-file-name "x" (make-temp-file "s3dl" t)))
-        (seen nil))
-    (s3-manager-test--in-object-buffer
-      (s3-manager-test--goto-object)
-      (cl-letf (((symbol-function 'read-file-name)
-                 (lambda (&rest _) destination)))
-        (s3-manager-test--with-fake-aws
-            (:stdout "Completed 1.0 KiB/2.0 KiB (500 B/s) with 1 file(s) remaining\\r"
-             :linger "0.5")
-          (s3-manager-get)
-          ;; Collect every status observed, since completion clears it.
-          (s3-manager-test--wait
-           (lambda ()
-             (push s3-manager--transfer-status seen)
-             (null s3-manager--operations)))))
-      (should (member "1.0 KiB/2.0 KiB 500 B/s" seen))
-      ;; Cleared once nothing is running.
-      (should (null s3-manager--transfer-status))
-      (should (equal (s3-manager--mode-line-status) "")))))
+  (s3-manager-test--with-scratch-directory (directory "s3dl")
+    (let ((destination (expand-file-name "x" directory))
+          (seen nil))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-object)
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) destination)))
+          (s3-manager-test--with-fake-aws
+              (:stdout "Completed 1.0 KiB/2.0 KiB (500 B/s) with 1 file(s) remaining\\r"
+               :linger "0.5")
+            (s3-manager-get)
+            ;; Collect every status observed, since completion clears it.
+            (s3-manager-test--wait
+             (lambda ()
+               (push s3-manager--transfer-status seen)
+               (null s3-manager--operations)))))
+        (should (member "1.0 KiB/2.0 KiB 500 B/s" seen))
+        ;; Cleared once nothing is running.
+        (should (null s3-manager--transfer-status))
+        (should (equal (s3-manager--mode-line-status) ""))))))
 
 (ert-deftest s3-manager-test-concurrent-transfers-are-counted ()
   "Finishing one transfer must not hide another still running."
-  (let ((destination (expand-file-name "x" (make-temp-file "s3dl" t))))
-    (s3-manager-test--in-object-buffer
-      (s3-manager-test--goto-object)
-      (cl-letf (((symbol-function 'read-file-name)
-                 (lambda (&rest _) destination)))
-        (s3-manager-test--with-fake-aws (:stdout "" :delay "0.4")
-          (s3-manager-get)
-          (s3-manager-get)
-          (should (= 2 (length s3-manager--operations)))
-          (should (string-match-p "2: " (s3-manager--mode-line-status)))
-          (should (s3-manager-test--wait
-                   (lambda () (null s3-manager--operations))))
-          (should (null s3-manager--transfer-status)))))))
+  (s3-manager-test--with-scratch-directory (directory "s3dl")
+    (let ((destination (expand-file-name "x" directory)))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-object)
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) destination)))
+          (s3-manager-test--with-fake-aws (:stdout "" :delay "0.4")
+            (s3-manager-get)
+            (s3-manager-get)
+            (should (= 2 (length s3-manager--operations)))
+            (should (string-match-p "2: " (s3-manager--mode-line-status)))
+            (should (s3-manager-test--wait
+                     (lambda () (null s3-manager--operations))))
+            (should (null s3-manager--transfer-status))))))))
 
 (ert-deftest s3-manager-test-failed-transfer-reports-and-clears ()
   (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))
-  (let ((destination (expand-file-name "x" (make-temp-file "s3dl" t))))
-    (s3-manager-test--in-object-buffer
-      (s3-manager-test--goto-object)
-      (cl-letf (((symbol-function 'read-file-name)
-                 (lambda (&rest _) destination)))
-        (s3-manager-test--with-fake-aws
-            (:stderr "fatal error: An error occurred (404) calling HeadObject\\n"
-             :exit 1)
-          (s3-manager-get)
-          (should (s3-manager-test--wait
-                   (lambda () (null s3-manager--operations))))))
-      ;; The counter came back down and the indicator is gone.
-      (should (null s3-manager--transfer-status))
-      (should (get-buffer "*S3 Manager Error*"))
-      (with-current-buffer "*S3 Manager Error*"
-        ;; Exit 1 from `aws s3' is partial success, not a flat failure.
-        (should (string-match-p "partial" (buffer-string))))))
-  (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))
+  (s3-manager-test--with-scratch-directory (directory "s3dl")
+    (let ((destination (expand-file-name "x" directory)))
+      (s3-manager-test--in-object-buffer
+        (s3-manager-test--goto-object)
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) destination)))
+          (s3-manager-test--with-fake-aws
+              (:stderr "fatal error: An error occurred (404) calling HeadObject\\n"
+               :exit 1)
+            (s3-manager-get)
+            (should (s3-manager-test--wait
+                     (lambda () (null s3-manager--operations))))))
+        ;; The counter came back down and the indicator is gone.
+        (should (null s3-manager--transfer-status))
+        (should (get-buffer "*S3 Manager Error*"))
+        (with-current-buffer "*S3 Manager Error*"
+          ;; Exit 1 from `aws s3' is partial success, not a flat failure.
+          (should (string-match-p "partial" (buffer-string))))))
+    (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*"))))
 
 (ert-deftest s3-manager-test-download-is-reachable-without-a-key ()
   "`G' is deliberately unbound; `C' and `M-x' both still reach the downloads.
@@ -3532,7 +3727,7 @@ S3 listing -- and it would cost `G', which Evil wants for end-of-buffer."
      (setq tabulated-list-format s3-manager--object-list-format)
      (tabulated-list-init-header)
      (let ((s3-manager--cache (make-hash-table :test #'equal)))
-       (s3-manager--render-objects
+       (s3-manager-test--render
         (s3-manager-test--json "list-objects-many.json")))
      ,@body))
 
@@ -3554,17 +3749,17 @@ S3 listing -- and it would cost `G', which Evil wants for end-of-buffer."
      (car (seq-filter (lambda (e) (eq (s3-manager-entry-type e) 'object))
                       s3-manager--entries)))
     (s3-manager-mark-delete)
-    (should (equal (s3-manager--marked-keys) '("a.txt")))
+    (should (equal (s3-manager-test--flagged-keys) '("a.txt")))
     ;; `d' advances, Dired-style, so a second one marks the next row.
     (s3-manager-mark-delete)
-    (should (equal (s3-manager--marked-keys) '("a.txt" "b.txt")))
+    (should (equal (s3-manager-test--flagged-keys) '("a.txt" "b.txt")))
     ;; And `u' removes going back over them.
     (goto-char (point-min))
     (s3-manager--goto-entry
      (car (seq-filter (lambda (e) (equal (s3-manager-entry-key e) "a.txt"))
                       s3-manager--entries)))
     (s3-manager-unmark)
-    (should (equal (s3-manager--marked-keys) '("b.txt")))))
+    (should (equal (s3-manager-test--flagged-keys) '("b.txt")))))
 
 (ert-deftest s3-manager-test-marks-appear-in-the-buffer ()
   "The reserved padding column is where the tag goes."
@@ -3589,7 +3784,7 @@ rather than preserving live ones."
     (s3-manager-mark-delete)
     (should (member "D" (s3-manager-test--mark-line-chars)))
     (s3-manager--print-list)
-    (should (equal (s3-manager--marked-keys) '("b.txt")))
+    (should (equal (s3-manager-test--flagged-keys) '("b.txt")))
     (should (member "D" (s3-manager-test--mark-line-chars)))))
 
 (ert-deftest s3-manager-test-marks-survive-a-re-sort ()
@@ -3601,7 +3796,7 @@ rather than preserving live ones."
     (s3-manager-mark-delete)
     (setq tabulated-list-sort-key '("Size" . t))
     (s3-manager--print-list)
-    (should (equal (s3-manager--marked-keys) '("c.txt")))
+    (should (equal (s3-manager-test--flagged-keys) '("c.txt")))
     (should (member "D" (s3-manager-test--mark-line-chars)))))
 
 (ert-deftest s3-manager-test-unmark-all ()
@@ -3611,10 +3806,10 @@ rather than preserving live ones."
                       s3-manager--entries)))
     (s3-manager-mark-delete)
     (s3-manager-mark-delete)
-    (should (= 2 (length (s3-manager--marked-keys))))
+    (should (= 2 (length (s3-manager-test--flagged-keys))))
     (cl-letf (((symbol-function 'message) #'ignore))
       (s3-manager-unmark-all))
-    (should (null (s3-manager--marked-keys)))
+    (should (null (s3-manager-test--flagged-keys)))
     (should-not (member "D" (s3-manager-test--mark-line-chars)))))
 
 (ert-deftest s3-manager-test-prefixes-cannot-be-marked ()
@@ -3622,7 +3817,7 @@ rather than preserving live ones."
   (s3-manager-test--in-many-buffer
     (s3-manager--goto-entry (s3-manager--directory-entry "sub/" ""))
     (should-error (s3-manager-mark-delete) :type 'user-error)
-    (should (null (s3-manager--marked-keys)))))
+    (should (null (s3-manager-test--flagged-keys)))))
 
 (ert-deftest s3-manager-test-marks-are-dropped-when-the-prefix-changes ()
   "Marks name keys in one listing.
@@ -3653,7 +3848,7 @@ by `x', which would delete objects the user cannot see."
      (setq tabulated-list-format s3-manager--object-list-format)
      (tabulated-list-init-header)
      (let ((s3-manager--cache (make-hash-table :test #'equal)))
-       (s3-manager--render-objects (s3-manager-test--json ,fixture)))
+       (s3-manager-test--render (s3-manager-test--json ,fixture)))
      ,@body))
 
 (defun s3-manager-test--printed-keys ()
@@ -3812,7 +4007,24 @@ Execution must delete exactly the flagged key."
           (should (member "README.md" (s3-manager-test--printed-keys)))
           (s3-manager-test--goto-key "README.md")
           (s3-manager-mark-delete)
-          (should (equal (s3-manager--marked-keys) '("README.md"))))))))
+          (should (equal (s3-manager-test--flagged-keys) '("README.md"))))))))
+
+(ert-deftest s3-manager-test-failed-load-more-keeps-its-rows-and-reports ()
+  "A failed `+' leaves the rows already shown and the token, and reports why."
+  (s3-manager-test--in-listing "list-objects-truncated-with-prefix.json"
+    (let ((rows (length s3-manager--entries))
+          (token s3-manager--next-token))
+      (s3-manager-test--with-fresh-error-buffer
+        (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                  ((symbol-function 'message) #'ignore))
+          (s3-manager-test--with-fake-aws (:exit 254 :stderr "boom-from-the-cli")
+            (s3-manager-load-more)
+            (should (s3-manager-test--wait
+                     (lambda () (eq s3-manager--status 'error))))))
+        (should (= rows (length s3-manager--entries)))
+        (should (equal token s3-manager--next-token))
+        (should (string-match-p "boom-from-the-cli"
+                                (s3-manager-test--error-text)))))))
 
 (ert-deftest s3-manager-test-failed-load-more-keeps-its-token ()
   "A failed next-page request keeps its token, so pressing again asks for the same page."
@@ -3923,7 +4135,7 @@ Execution must delete exactly the flagged key."
     (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
       (should-error (s3-manager-execute) :type 'user-error))
     ;; The marks are still there, so the user can reconsider.
-    (should (= 1 (length (s3-manager--marked-keys))))))
+    (should (= 1 (length (s3-manager-test--flagged-keys))))))
 
 (ert-deftest s3-manager-test-delete-prompt-says-what-it-destroys ()
   "The delete question gives the count, the listing and the names it will delete."
@@ -4460,7 +4672,7 @@ Unrelated prefixes stay cached."
                 s3-manager--prefix "only/")
           (setq tabulated-list-format s3-manager--object-list-format)
           (tabulated-list-init-header)
-          (s3-manager--render-objects (s3-manager-test--json "list-objects-only.json"))
+          (s3-manager-test--render (s3-manager-test--json "list-objects-only.json"))
           (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
                     ((symbol-function 'message) #'ignore))
             (s3-manager-test--with-fake-aws (:stdout "{}" :argv-file argv-file)
@@ -5500,6 +5712,32 @@ overwrite."
             (should-error (s3-manager-upload) :type 'user-error))
         (delete-directory directory t)))))
 
+(ert-deftest s3-manager-test-upload-refuses-a-fifo ()
+  "A fifo is refused: `aws s3 cp' would read it until something writes to it."
+  (skip-unless (executable-find "mkfifo"))
+  (let* ((directory (make-temp-file "s3-fifo" t))
+         (fifo (expand-file-name "pipe" directory)))
+    (unwind-protect
+        (progn
+          (should (= 0 (call-process "mkfifo" nil nil nil fifo)))
+          (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) fifo)))
+            (let ((err (should-error (s3-manager--upload-source) :type 'user-error)))
+              (should (string-match-p "not a regular file" (cadr err))))))
+      (delete-directory directory t))))
+
+(ert-deftest s3-manager-test-upload-refuses-an-unreadable-file ()
+  "A file the user cannot read is refused before any transfer is attempted."
+  (skip-when (eql (user-uid) 0))
+  (let ((path (make-temp-file "s3-unreadable" nil ".txt" "x\n")))
+    (unwind-protect
+        (progn
+          (set-file-modes path #o000)
+          (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) path)))
+            (let ((err (should-error (s3-manager--upload-source) :type 'user-error)))
+              (should (string-match-p "not readable" (cadr err))))))
+      (set-file-modes path #o600)
+      (delete-file path))))
+
 (ert-deftest s3-manager-test-upload-refuses-a-source-that-vanished ()
   "The window between the prompt and the transfer is real: a probe round
 trip and an unbounded confirmation sit inside it."
@@ -5515,8 +5753,7 @@ trip and an unbounded confirmation sit inside it."
   "The listing on screen has changed, so its cache entry must go first."
   (s3-manager-test--in-object-buffer
     (let ((s3-manager--cache (make-hash-table :test #'equal)))
-      (s3-manager--cache-put (s3-manager--cache-key)
-                             tabulated-list-entries s3-manager--entries nil)
+      (s3-manager--cache-put (s3-manager--cache-key) s3-manager--entries nil)
       (s3-manager--cache-put (s3-manager--cache-key "other/") nil nil nil)
       (s3-manager--after-upload "media" '("README.md"))
       ;; This prefix was dropped; an unrelated one was not.
@@ -6746,6 +6983,46 @@ The sweep on `kill-emacs-hook' is the only thing left to recover it."
       (when (buffer-live-p view-buffer) (kill-buffer view-buffer))
       (delete-file argv-file))))
 
+(defvar s3-manager-test--pwned nil
+  "Set by a file-local `eval:' in a viewed object, which must never run.")
+
+(ert-deftest s3-manager-test-view-applies-no-file-local-settings ()
+  "Object bytes are data: a `-*-' line or a Local Variables block is ignored."
+  ;; Batch Emacs drops a whole cookie that carries an `eval:', so the
+  ;; variables-only cases are the ones that show the file-local settings
+  ;; being applied at all.
+  (dolist (contents
+           (list (concat "-*- fill-column: 33; eval: (setq s3-manager-test--pwned t) -*-\n"
+                         "hello\n")
+                 (concat "hello\n\nLocal Variables:\nfill-column: 33\n"
+                         "eval: (setq s3-manager-test--pwned t)\nEnd:\n")
+                 "-*- fill-column: 33 -*-\nhello\n"
+                 "hello\n\nLocal Variables:\nfill-column: 33\nEnd:\n"))
+    (let* ((s3-manager-test--pwned nil)
+           (directory (file-name-as-directory (make-temp-file "s3-view-test-" t)))
+           (file (expand-file-name "a.txt" directory))
+           (asked nil))
+      (unwind-protect
+          (progn
+            (write-region contents nil file nil 'silent)
+            (cl-letf (((symbol-function 'pop-to-buffer-same-window) #'ignore)
+                      ((symbol-function 'y-or-n-p)
+                       (lambda (&rest _) (setq asked t) nil))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (&rest _) (setq asked t) nil)))
+              (s3-manager--display-view file "s3://media/a.txt"))
+            (with-current-buffer (find-buffer-visiting file)
+              (should-not (eql fill-column 33)))
+            (should-not asked)
+            (should-not s3-manager-test--pwned))
+        (when-let* ((buffer (find-buffer-visiting file)))
+          (kill-buffer buffer))
+        (delete-directory directory t)))))
+
+(ert-deftest s3-manager-test-view-discard-all-runs-at-exit ()
+  "Downloads still pending when Emacs exits are swept by the exit hook."
+  (should (memq #'s3-manager--view-discard-all kill-emacs-hook)))
+
 (ert-deftest s3-manager-test-view-picks-a-major-mode-from-the-name ()
   "Visiting a real file is what buys normal mode detection.
 The object keeps its own name, so `auto-mode-alist' applies as usual."
@@ -7024,13 +7301,12 @@ another."
 changed, personal configuration would silently stop taking effect."
   :tags '(evil)
   (skip-unless (ignore-errors (require 'evil nil t)))
-  (let ((map (copy-keymap s3-manager-mode-map)))
+  (let ((s3-manager-mode-map (copy-keymap s3-manager-mode-map)))
     (unwind-protect
         (progn
           (evil-define-key 'normal s3-manager-mode-map (kbd "RET") #'ignore)
           (s3-manager-test--with-evil-buffer 'normal
             (should (eq (key-binding (kbd "RET")) #'ignore))))
-      (setq s3-manager-mode-map map)
       ;; `evil-define-key' caches an auxiliary keymap inside the map it was
       ;; given; drop Evil's copy of it too so later tests see a clean map.
       (evil-normalize-keymaps))))
@@ -7059,9 +7335,6 @@ changed, personal configuration would silently stop taking effect."
           (should (eq (key-binding (kbd "K")) #'s3-manager-refresh))))
     (keymap-unset s3-manager-mode-map "K" t)))
 
-(provide 's3-manager-test)
-
-;;; s3-manager-test.el ends here
 
 ;;;; Copy between S3 locations
 
@@ -7203,6 +7476,37 @@ changed, personal configuration would silently stop taking effect."
                        (length (s3-manager-test--cp-records argv-file)))))
         (delete-file argv-file)))))
 
+
+(ert-deftest s3-manager-test-single-move-unverified-asks-a-typed-question ()
+  "A move whose existence check is refused is confirmed by a typed answer, as a copy is."
+  (dolist (answer '(nil t))
+    (let ((argv-file (make-temp-file "s3-mv-argv"))
+          (asked nil)
+          (quick nil))
+      (unwind-protect
+          (progn
+            (s3-manager-test--in-object-buffer
+              (s3-manager-test--goto-object)
+              (s3-manager-test--copying-to "s3://backup/renamed.md"
+                (cl-letf (((symbol-function 'yes-or-no-p)
+                           (lambda (p) (push p asked) answer))
+                          ((symbol-function 'y-or-n-p)
+                           (lambda (p) (push p quick) t))
+                          ((symbol-function 'message) #'ignore))
+                  (s3-manager-test--with-fake-aws
+                      (:stdout "" :argv-file argv-file
+                       :head-exit 254 :head-stderr s3-manager-test--head-403)
+                    (s3-manager-rename)
+                    (should (s3-manager-test--wait (lambda () asked)))
+                    (when answer
+                      (should (s3-manager-test--wait
+                               (lambda () (s3-manager-test--mv-records argv-file)))))
+                    (s3-manager-test--wait #'ignore 0.3)))))
+            (should (string-match-p "anyway" (car asked)))
+            (should-not quick)
+            (should (= (if answer 1 0)
+                       (length (s3-manager-test--mv-records argv-file)))))
+        (delete-file argv-file)))))
 
 (ert-deftest s3-manager-test-recursive-questions-say-what-is-unchecked ()
   "Each unbounded form says it does not check overwrites; a move also says it deletes."
@@ -7380,6 +7684,18 @@ at all, because only backup/'s own listing was re-read."
 
 ;;;; Rename and move
 
+(defun s3-manager-test--mv-records (file)
+  "Return the `s3 mv' invocations the double recorded in FILE."
+  (seq-filter (lambda (r) (member "mv" r))
+              (s3-manager-test--argv-records file)))
+
+(defun s3-manager-test--listed-prefixes (file)
+  "Return the Prefix of each list-objects-v2 call recorded in FILE, \"\" at the root."
+  (mapcar (lambda (record)
+            (or (alist-get 'Prefix (s3-manager-test--parameters record)) ""))
+          (seq-filter (lambda (r) (member "list-objects-v2" r))
+                      (s3-manager-test--argv-records file))))
+
 (ert-deftest s3-manager-test-rename-key-is-bound ()
   (should (eq (keymap-lookup s3-manager-mode-map "r") #'s3-manager-rename)))
 
@@ -7442,6 +7758,49 @@ this spelling -- dropping the trailing slash on a prefix walks past it."
           (should (equal "" (with-temp-buffer
                               (insert-file-contents argv-file)
                               (buffer-string)))))
+      (delete-file argv-file))))
+
+(ert-deftest s3-manager-test-failed-move-rereads-both-ends-and-says-what-is-left ()
+  "A move that exits 1 has moved some objects: both listings are re-read.
+The message says the move stopped part-way and what is still at the source."
+  (let ((argv-file (make-temp-file "s3-mv-argv"))
+        (messages nil))
+    (unwind-protect
+        (s3-manager-test--with-fresh-error-buffer
+          ;; The destination's listing is on screen too, so it is re-read.
+          (with-temp-buffer
+            (s3-manager-mode)
+            (setq s3-manager--profile "production" s3-manager--bucket "media"
+                  s3-manager--prefix "to/")
+            (setq tabulated-list-format s3-manager--object-list-format)
+            (tabulated-list-init-header)
+            (let ((s3-manager--cache (make-hash-table :test #'equal)))
+              (s3-manager-test--render
+               (s3-manager-test--json "list-objects-root.json")))
+            (s3-manager-test--in-object-buffer
+              (s3-manager-test--goto-object)
+              (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                        ((symbol-function 'message)
+                         (lambda (fmt &rest args)
+                           (push (apply #'format fmt args) messages))))
+                (s3-manager-test--copying-to "s3://media/to/renamed.md"
+                  (s3-manager-test--with-fake-aws
+                      (:stdout "{}" :exit 1 :argv-file argv-file
+                       :stderr "upload failed: s3://media/README.md\\n"
+                       :head-exit 254 :head-stderr s3-manager-test--head-404)
+                    (s3-manager-rename)
+                    (should (s3-manager-test--wait
+                             (lambda ()
+                               (let ((prefixes (s3-manager-test--listed-prefixes argv-file)))
+                                 (and (member "" prefixes)
+                                      (member "to/" prefixes))))))
+                    (should (s3-manager-test--wait
+                             (lambda ()
+                               (seq-find (lambda (m) (string-match-p "stopped part-way" m))
+                                         messages)))))))))
+          (let ((report (seq-find (lambda (m) (string-match-p "stopped part-way" m))
+                                  messages)))
+            (should (string-match-p "anything not moved is still at the source" report))))
       (delete-file argv-file))))
 
 (ert-deftest s3-manager-test-rename-a-prefix-says-the-originals-go ()
@@ -8315,6 +8674,34 @@ ANSWER is one of ?r, ?c or ?q.  Records the prompt in `offered'."
       (delete-file argv-file)
       (delete-directory destination t))))
 
+(ert-deftest s3-manager-test-recursive-download-creates-the-directory-when-confirmed ()
+  "A missing destination is created once its own question is answered yes."
+  (let* ((base (file-name-as-directory (make-temp-file "s3dlbase" t)))
+         (destination (concat base "new/"))
+         (argv-file (make-temp-file "s3-getr-argv"))
+         (asked nil))
+    (unwind-protect
+        (progn
+          (s3-manager-test--in-object-buffer
+            (s3-manager-test--goto-directory)
+            (cl-letf (((symbol-function 'read-directory-name)
+                       (lambda (&rest _) destination))
+                      ((symbol-function 'y-or-n-p)
+                       (lambda (p) (push p asked) t))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (p) (push p asked) t))
+                      ((symbol-function 'message) #'ignore))
+              (s3-manager-test--with-fake-aws (:stdout "" :argv-file argv-file)
+                (s3-manager-get-recursive)
+                (let ((records (s3-manager-test--wait-for-argv argv-file 1)))
+                  (should (= 1 (length records)))
+                  (should (member "--recursive" (car records)))))))
+          (should (= 1 (length asked)))
+          (should (string-match-p "Create .*new/" (car asked)))
+          (should (file-directory-p destination)))
+      (delete-file argv-file)
+      (delete-directory base t))))
+
 (ert-deftest s3-manager-test-recursive-download-creates-nothing-when-declined ()
   "A missing destination is created only after a yes to its own question."
   (let* ((base (file-name-as-directory (make-temp-file "s3dlbase" t)))
@@ -8832,7 +9219,7 @@ in most listings, so a cache check cannot tell the two apart."
       (should (eql s3-manager--delete-char
                    (gethash (car marked) s3-manager--marks))))))
 
-(ert-deftest s3-manager-test-marked-keys-reads-only-the-delete-char ()
+(ert-deftest s3-manager-test-entries-marked-reads-only-the-delete-char ()
   "`x' acts on the flag, and will keep doing so once `*' exists."
   (s3-manager-test--in-many-buffer
     (let ((keys (mapcar #'s3-manager-entry-key
@@ -8843,7 +9230,7 @@ in most listings, so a cache check cannot tell the two apart."
       (puthash (nth 0 keys) s3-manager--delete-char s3-manager--marks)
       ;; Any other character is not a deletion flag, whatever it means later.
       (puthash (nth 1 keys) ?* s3-manager--marks)
-      (should (equal (s3-manager--marked-keys) (list (nth 0 keys)))))))
+      (should (equal (s3-manager-test--flagged-keys) (list (nth 0 keys)))))))
 
 (ert-deftest s3-manager-test-entries-marked-skips-a-directory ()
   "A zero-byte object whose key ends in a slash is in Contents too.
@@ -8859,7 +9246,7 @@ carry the same key."
       (puthash (s3-manager-entry-key directory) s3-manager--delete-char
                s3-manager--marks)
       (should-not (s3-manager--entries-marked s3-manager--delete-char))
-      (should-not (s3-manager--marked-keys)))))
+      (should-not (s3-manager-test--flagged-keys)))))
 
 (ert-deftest s3-manager-test-put-tag-renders-and-clears ()
   (s3-manager-test--in-many-buffer
@@ -10121,7 +10508,7 @@ A whole listing says how many entries it has, and offers no more."
      (setq tabulated-list-format s3-manager--object-list-format)
      (tabulated-list-init-header)
      (let ((s3-manager--cache (make-hash-table :test #'equal)))
-       (s3-manager--render-objects
+       (s3-manager-test--render
         '((Contents . [((Key . "backups/ok.txt") (Size . 10)
                         (LastModified . "2026-09-01T00:00:00+00:00"))
                        ((Key . "backups/~root") (Size . 10)
@@ -10296,7 +10683,7 @@ collision `s3-manager-dired-upload' refuses in the other direction."
           (setq tabulated-list-format s3-manager--object-list-format)
           (tabulated-list-init-header)
           (let ((s3-manager--cache (make-hash-table :test #'equal)))
-            (s3-manager--render-objects
+            (s3-manager-test--render
              '((Contents . [((Key . "A.txt") (Size . 10)
                              (LastModified . "2026-09-01T00:00:00+00:00"))
                             ((Key . "a.txt") (Size . 10)
@@ -10395,7 +10782,7 @@ directory, not a directory path handed to `aws s3 cp'."
           (setq tabulated-list-format s3-manager--object-list-format)
           (tabulated-list-init-header)
           (let ((s3-manager--cache (make-hash-table :test #'equal)))
-            (s3-manager--render-objects
+            (s3-manager-test--render
              '((Contents . [((Key . "photos/ok.txt") (Size . 10)
                              (LastModified . "2026-09-01T00:00:00+00:00"))
                             ((Key . "photos/marker/") (Size . 0)
@@ -10545,3 +10932,7 @@ an assertion on its contents failed on an argv still being written."
           (should (equal (s3-manager-test--argv-records file)
                          '(("--profile" "production")))))
       (delete-file file))))
+
+(provide 's3-manager-test)
+
+;;; s3-manager-test.el ends here
