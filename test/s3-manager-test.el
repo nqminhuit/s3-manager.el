@@ -743,6 +743,34 @@ It was only `message'd, so it was gone by the next keystroke."
 (ert-deftest s3-manager-test-show-errors-key-is-bound ()
   (should (eq (keymap-lookup s3-manager-mode-map "!") #'s3-manager-show-errors)))
 
+(ert-deftest s3-manager-test-error-window-follows-the-newest-report ()
+  "A window showing the error buffer moves to the newest report, selecting nothing."
+  (s3-manager-test--with-fresh-error-buffer
+    (save-window-excursion
+      (let* ((selected (selected-window))
+             (window (split-window selected))
+             (err (list 's3-manager-cli-error "aws s3api list-buckets" 255
+                        "Unable to locate credentials"))
+             (newest nil))
+        (cl-letf (((symbol-function 'message) #'ignore))
+          (let ((s3-manager-display-errors nil))
+            (s3-manager--report-error err "first")
+            (set-window-buffer window (get-buffer s3-manager--error-buffer))
+            (s3-manager--report-error err "second")))
+        (with-current-buffer s3-manager--error-buffer
+          (save-excursion
+            (goto-char (point-min))
+            (re-search-forward "^=== " nil)
+            (re-search-forward "^=== " nil)
+            (setq newest (match-beginning 0))))
+        (should (eq (selected-window) selected))
+        (should (= (window-point window) newest))
+        (set-window-point window (point-min))
+        (cl-letf (((symbol-function 'message) #'ignore))
+          (s3-manager-show-errors))
+        (should (eq (selected-window) selected))
+        (should (= (window-point window) newest))))))
+
 
 ;;;; Transport: success paths
 
@@ -2085,7 +2113,7 @@ The result is a plist: :prompt, :default and :chosen (the callback's argument)."
     (tabulated-list-init-header)
     (s3-manager--render-buckets nil)
     (should (null tabulated-list-entries))
-    (should (string-match-p "empty" header-line-format))))
+    (should (string-match-p "empty" (s3-manager-test--header)))))
 
 (ert-deftest s3-manager-test-bucket-buffer-end-to-end ()
   "A live-shaped round trip: request, render, header line, status."
@@ -2098,11 +2126,11 @@ The result is a plist: :prompt, :default and :chosen (the callback's argument)."
       (should (equal s3-manager--prefix ""))
       ;; The fetch is asynchronous, so it is still loading right now.
       (should (eq s3-manager--status 'loading))
-      (should (string-match-p "loading" header-line-format))
+      (should (string-match-p "loading" (s3-manager-test--header)))
       (should (s3-manager-test--wait (lambda () (null s3-manager--status))))
       (should (equal (mapcar #'car tabulated-list-entries) '("media")))
-      (should (string-match-p "1 bucket" header-line-format))
-      (should (string-match-p "production" header-line-format)))))
+      (should (string-match-p "1 bucket" (s3-manager-test--header)))
+      (should (string-match-p "production" (s3-manager-test--header))))))
 
 (ert-deftest s3-manager-test-bucket-buffer-is-named-per-profile ()
   (s3-manager-test--with-fake-aws (:stdout s3-manager-test--no-buckets-json)
@@ -2135,7 +2163,7 @@ The result is a plist: :prompt, :default and :chosen (the callback's argument)."
        :exit 254)
     (s3-manager-test--in-bucket-buffer "production"
       (should (s3-manager-test--wait (lambda () (eq s3-manager--status 'error))))
-      (should (string-match-p "failed" header-line-format))
+      (should (string-match-p "failed" (s3-manager-test--header)))
       (should (get-buffer "*S3 Manager Error*"))
       (with-current-buffer "*S3 Manager Error*"
         (should (string-match-p "AccessDenied" (buffer-string))))))
@@ -2182,7 +2210,7 @@ their loss entirely."
       (should (string-match-p "Name" first-line))
       (should (string-match-p "Created" first-line)))
     ;; and the S3 context still owns the header line
-    (should (string-match-p "buckets" header-line-format))))
+    (should (string-match-p "buckets" (s3-manager-test--header)))))
 
 (ert-deftest s3-manager-test-mode-reserves-a-mark-column ()
   "`tabulated-list-put-tag' silently does nothing when padding is 0."
@@ -2416,7 +2444,7 @@ right-hand end."
 Reversing a column makes `tabulated-list-mode' call the sorter with its
 two arguments swapped, which -- unguarded -- flips the directory-first
 ranking along with the column being sorted."
-  (dolist (column '("Name" "Size" "Modified"))
+  (dolist (column '("Name" "Size" "Modified (UTC)"))
     (with-temp-buffer
       (s3-manager-mode)
       (setq tabulated-list-format s3-manager--object-list-format)
@@ -2516,7 +2544,7 @@ and prefixes together."
     (s3-manager--render-objects
      (s3-manager-test--json "list-objects-truncated.json"))
     (should s3-manager--next-token)
-    (should (string-match-p "for more" header-line-format))))
+    (should (string-match-p "for more" (s3-manager-test--header)))))
 
 
 ;;;; Navigation
@@ -2601,7 +2629,7 @@ equality is structural."
       (unwind-protect
           (with-current-buffer buffer
             (should (s3-manager-test--wait (lambda () (null s3-manager--status))))
-            (should (equal tabulated-list-sort-key '("Modified" . t)))
+            (should (equal tabulated-list-sort-key '("Modified (UTC)" . t)))
             (goto-char (point-min))
             (let (order)
               (while (not (eobp))
@@ -2947,7 +2975,7 @@ and no Emacs file browser behaves that way."
       (should (equal (mapcar #'s3-manager-entry-key s3-manager--entries)
                      '("a.txt" "images/" "videos/" "README.md")))
       ;; The header no longer offers more.
-      (should-not (string-match-p "for more" header-line-format)))))
+      (should-not (string-match-p "for more" (s3-manager-test--header))))))
 
 (ert-deftest s3-manager-test-load-more-sends-the-token ()
   (s3-manager-test--with-clean-cache
@@ -2996,6 +3024,27 @@ and no Emacs file browser behaves that way."
   (should-not (commandp (keymap-lookup s3-manager-mode-map "g")))
   (should (eq (keymap-lookup s3-manager-mode-map "g g")
               #'s3-manager-beginning-of-listing)))
+
+(ert-deftest s3-manager-test-load-more-on-a-complete-listing-names-the-folder-key ()
+  "On a complete listing `+' says so and names the key that makes a folder."
+  (with-temp-buffer
+    (s3-manager-mode)
+    (setq s3-manager--bucket "media" s3-manager--next-token nil)
+    (let ((err (should-error (s3-manager-load-more) :type 'user-error)))
+      (should (string-match-p (regexp-quote "M-+ creates a folder") (cadr err))))))
+
+(ert-deftest s3-manager-test-load-more-names-a-rebound-folder-key ()
+  "The hint follows a rebinding of the folder command instead of naming M-+."
+  (with-temp-buffer
+    (s3-manager-mode)
+    (let ((map (copy-keymap s3-manager-mode-map)))
+      (keymap-set map "M-+" nil)
+      (keymap-set map "F" #'s3-manager-create-directory)
+      (use-local-map map)
+      (setq s3-manager--bucket "media" s3-manager--next-token nil)
+      (let ((err (should-error (s3-manager-load-more) :type 'user-error)))
+        (should (string-match-p "F creates a folder" (cadr err)))
+        (should-not (string-match-p (regexp-quote "M-+") (cadr err)))))))
 
 
 ;;;; Transfers
@@ -3456,13 +3505,13 @@ releases it."
   (when (get-buffer "*S3 Manager Error*") (kill-buffer "*S3 Manager Error*")))
 
 (ert-deftest s3-manager-test-download-is-reachable-without-a-key ()
-  "`G' and `R' are deliberately unbound; `C' and `M-x' both still reach them.
+  "`G' is deliberately unbound; `C' and `M-x' both still reach the downloads.
 
 `s3-manager-copy' falls back to these two when no other window holds
 anything, so a key each would only buy forcing a download past a visible
 S3 listing -- and it would cost `G', which Evil wants for end-of-buffer."
   (should-not (keymap-lookup s3-manager-mode-map "G"))
-  (should-not (keymap-lookup s3-manager-mode-map "R"))
+  (should (eq (keymap-lookup s3-manager-mode-map "R") #'s3-manager-rename))
   ;; Still commands, so `M-x' reaches them.
   (should (commandp 's3-manager-get))
   (should (commandp 's3-manager-get-recursive))
@@ -6607,7 +6656,7 @@ directory it is meant to live in: `(expand-file-name \"../../etc/passwd\"
     (setq s3-manager--profile "p" s3-manager--bucket "b"
           s3-manager--prefix "50%-off/")
     (s3-manager--update-header-line)
-    (should (string-match-p "50%%-off/" header-line-format))))
+    (should (string-match-p "50%%-off/" (s3-manager-test--header)))))
 
 (ert-deftest s3-manager-test-failed-view-releases-its-directory ()
   "A transfer that fails must not leave an empty view directory behind."
@@ -6959,9 +7008,14 @@ another."
     ;; `G' was ours until the map stopped binding it; Evil gets it back, which
     ;; is half the reason for unbinding it.
     (should (eq (key-binding (kbd "G")) #'evil-goto-line))
-    ;; Inherited from the parent maps, and equally required by the manual.
-    (should (eq (key-binding (kbd "n")) #'next-line))
-    (should (eq (key-binding (kbd "p")) #'previous-line))
+    (should (eq (key-binding (kbd "h")) #'evil-backward-char))
+    (should (eq (key-binding (kbd "0")) #'evil-beginning-of-line))
+    (should (eq (key-binding (kbd "?")) #'evil-search-backward))
+    (should (eq (key-binding (kbd "SPC")) #'evil-forward-char))
+    ;; Bound in the parent maps, which the overriding map leaves out.
+    (should (eq (key-binding (kbd "n")) #'evil-search-next))
+    (should (eq (key-binding (kbd "p")) #'evil-paste-after))
+    ;; Also inherited, but kept on purpose.
     (should (eq (key-binding (kbd "q")) #'quit-window))))
 
 (ert-deftest s3-manager-test-evil-user-bindings-still-win ()
@@ -6980,6 +7034,30 @@ changed, personal configuration would silently stop taking effect."
       ;; `evil-define-key' caches an auxiliary keymap inside the map it was
       ;; given; drop Evil's copy of it too so later tests see a clean map.
       (evil-normalize-keymaps))))
+
+(ert-deftest s3-manager-test-evil-keeps-the-package-keys-in-each-state ()
+  "The package's keys, and `q' and `S', win in normal, motion and visual state."
+  :tags '(evil)
+  (skip-unless (ignore-errors (require 'evil nil t)))
+  (dolist (state '(normal motion visual))
+    (s3-manager-test--with-evil-buffer state
+      (should (eq (key-binding (kbd "m")) #'s3-manager-mark))
+      (should (eq (key-binding (kbd "d")) #'s3-manager-mark-delete))
+      (should (eq (key-binding (kbd "x")) #'s3-manager-execute))
+      (should (eq (key-binding (kbd "R")) #'s3-manager-rename))
+      (should (eq (key-binding (kbd "q")) #'quit-window))
+      (should (eq (key-binding (kbd "S")) (keymap-lookup s3-manager-mode-map "S"))))))
+
+(ert-deftest s3-manager-test-evil-takes-a-key-added-after-load ()
+  "A key added to the mode map after loading reaches Evil in a new listing."
+  :tags '(evil)
+  (skip-unless (ignore-errors (require 'evil nil t)))
+  (unwind-protect
+      (progn
+        (keymap-set s3-manager-mode-map "K" #'s3-manager-refresh)
+        (s3-manager-test--with-evil-buffer 'normal
+          (should (eq (key-binding (kbd "K")) #'s3-manager-refresh))))
+    (keymap-unset s3-manager-mode-map "K" t)))
 
 (provide 's3-manager-test)
 
@@ -7304,6 +7382,14 @@ at all, because only backup/'s own listing was re-read."
 
 (ert-deftest s3-manager-test-rename-key-is-bound ()
   (should (eq (keymap-lookup s3-manager-mode-map "r") #'s3-manager-rename)))
+
+(ert-deftest s3-manager-test-rename-is-bound-to-R-and-r ()
+  "`R' is Dired's rename key and runs the same command as `r'; hints name `r'."
+  (should (eq (keymap-lookup s3-manager-mode-map "R") #'s3-manager-rename))
+  (should (eq (keymap-lookup s3-manager-mode-map "r") #'s3-manager-rename))
+  (with-temp-buffer
+    (s3-manager-mode)
+    (should (equal (substitute-command-keys "\\[s3-manager-rename]") "r"))))
 
 (ert-deftest s3-manager-test-rename-argv-uses-mv ()
   "`s3 mv' copies and deletes per object, so nothing is lost part-way."
@@ -9742,15 +9828,11 @@ than stopping it half-way through."
 ;;;; The header line names the marks
 
 (defun s3-manager-test--header ()
-  "Return this buffer's header line string.
-
-Not `format-mode-line': in batch there is no window showing this buffer,
-so it formats the selected window's header instead and answers \"\".
-The value here is always a string built by
-`s3-manager--update-header-line', so reading it is reading what would be
-displayed -- bar the `%%' doubling `s3-manager--quote-percent' adds,
-which no assertion below looks at."
-  header-line-format)
+  "Return this buffer's header line as one string.
+The path is `s3-manager--header-path' at 1000 columns, so a test reads every
+part of the header.  Not `format-mode-line': in batch no window shows this
+buffer."
+  (concat (car header-line-format) (s3-manager--header-path 1000)))
 
 (ert-deftest s3-manager-test-header-names-the-marks ()
   "A mark is input to a command and can be scrolled off screen."
@@ -9833,6 +9915,197 @@ listing, so the count in that buffer has to follow."
     (s3-manager--print-list)
     (s3-manager--update-header-line)
     (should (string-match-p "1 marked" (s3-manager-test--header)))))
+
+
+(ert-deftest s3-manager-test-header-path-keeps-a-fitting-path ()
+  "A path that fits its width is shown whole."
+  (with-temp-buffer
+    (s3-manager-mode)
+    (setq s3-manager--bucket "media" s3-manager--prefix "photos/")
+    (should (equal (s3-manager--header-path 40) "s3://media/photos/"))))
+
+(ert-deftest s3-manager-test-header-path-cuts-from-the-left ()
+  "A path too long for its width loses its left end, behind an ellipsis.
+Widths are in columns, so a wide character counts for two."
+  (with-temp-buffer
+    (s3-manager-mode)
+    (setq s3-manager--bucket "media" s3-manager--prefix "日本語/2026/report/")
+    (dolist (width '(12 20 25))
+      (let ((path (s3-manager--header-path width)))
+        (should (string-prefix-p "…" path))
+        (should (string-suffix-p "report/" path))
+        (should (<= (string-width path) width))))
+    (setq s3-manager--prefix "日本語/日本語/日本語/")
+    (should (equal (s3-manager--header-path 9) "…/日本語/"))))
+
+(ert-deftest s3-manager-test-header-path-doubles-a-percent-at-the-cut ()
+  "A % that survives the cut is doubled, and the cut never splits a %%."
+  (with-temp-buffer
+    (s3-manager-mode)
+    (setq s3-manager--bucket "media" s3-manager--prefix "50%-off/")
+    (let ((path (s3-manager--header-path 7)))
+      (should (equal path "…%%-off/"))
+      (should-not (string-match-p "[^%]%[^%]" path))
+      (should (<= (string-width (replace-regexp-in-string "%%" "%" path)) 7)))))
+
+(ert-deftest s3-manager-test-header-path-tolerates-tiny-widths ()
+  "Widths of 0 and 1 must not signal; one column leaves just the ellipsis."
+  (with-temp-buffer
+    (s3-manager-mode)
+    (setq s3-manager--bucket "media" s3-manager--prefix "a/long/path/")
+    (should (stringp (s3-manager--header-path 0)))
+    (should (equal (s3-manager--header-path 1) "…"))))
+
+(ert-deftest s3-manager-test-header-path-names-the-bucket-list ()
+  (with-temp-buffer
+    (s3-manager-mode)
+    (should (equal (s3-manager--header-path 40) "buckets"))))
+
+(ert-deftest s3-manager-test-header-lead-holds-profile-count-and-marks ()
+  "The first part of the header holds the profile, count and marks, not the path."
+  (s3-manager-test--in-many-buffer
+    (s3-manager-test--goto-key "a.txt")
+    (s3-manager-mark)
+    (s3-manager--update-header-line)
+    (let ((lead (car header-line-format)))
+      (should (string-match-p "production" lead))
+      (should (string-match-p "4 entries" lead))
+      (should (string-match-p "1 marked" lead))
+      (should-not (string-match-p "s3://" lead))
+      (should (string-match-p "s3://media/" (s3-manager-test--header))))))
+
+(ert-deftest s3-manager-test-header-lead-ignores-a-long-prefix ()
+  "A very long prefix changes only the path, so the first part stays the same."
+  (s3-manager-test--in-many-buffer
+    (s3-manager--update-header-line)
+    (let ((short (car header-line-format)))
+      (setq s3-manager--prefix (concat (make-string 300 ?x) "/"))
+      (s3-manager--update-header-line)
+      (should (equal (car header-line-format) short))
+      (should (string-prefix-p "…" (s3-manager--header-path 40)))
+      (should (string-suffix-p "/" (s3-manager--header-path 40))))))
+
+(ert-deftest s3-manager-test-header-counts-name-the-loaded-rows-and-key ()
+  "A cut listing says how many rows it has and the key for more.
+A whole listing says how many entries it has, and offers no more."
+  (s3-manager-test--in-listing "list-objects-truncated.json"
+    (let ((key (key-description
+                (where-is-internal 's3-manager-load-more s3-manager-mode-map t))))
+      (should (string-match-p
+               (regexp-quote (format "first %d by name, %s for more"
+                                     (length tabulated-list-entries) key))
+               (s3-manager-test--header)))))
+  (s3-manager-test--in-listing "list-objects-root.json"
+    (should (string-match-p (format "%d entries" (length tabulated-list-entries))
+                            (s3-manager-test--header)))
+    (should-not (string-match-p "for more" (s3-manager-test--header)))))
+
+;;;; The menu, the docstring and eldoc
+
+(defun s3-manager-test--menu-items (menu)
+  "Return the menu-item bindings in MENU, those of its submenus included."
+  (let (items)
+    (dolist (entry (cdr menu))
+      (when (and (consp entry) (eq (cadr entry) 'menu-item))
+        (push (cdr entry) items)
+        (let ((command (nth 3 entry)))
+          (when (keymapp command)
+            (setq items (append (s3-manager-test--menu-items command) items))))))
+    items))
+
+(ert-deftest s3-manager-test-menu-entries-run-commands ()
+  "Every entry in the S3 menu runs a command, submenus included."
+  (let ((commands (seq-remove
+                   #'keymapp
+                   (delq nil (mapcar (lambda (item) (nth 2 item))
+                                     (s3-manager-test--menu-items
+                                      s3-manager-mode-menu))))))
+    (should (> (length commands) 20))
+    (dolist (command commands)
+      (should (commandp command)))))
+
+(ert-deftest s3-manager-test-menu-cancel-is-enabled-only-while-operating ()
+  (let* ((item (seq-find (lambda (item) (equal (nth 1 item) "Cancel Operations"))
+                         (s3-manager-test--menu-items s3-manager-mode-menu)))
+         (enable (plist-get (nthcdr 3 item) :enable)))
+    (should item)
+    (with-temp-buffer
+      (s3-manager-mode)
+      (setq s3-manager--operations nil)
+      (should-not (eval enable t))
+      (setq s3-manager--operations (list 'running))
+      (should (eval enable t)))))
+
+(ert-deftest s3-manager-test-mode-docstring-names-every-keyless-command ()
+  "A command with no key must be named in the mode docstring to be found."
+  (let ((doc (documentation 's3-manager-mode t))
+        (entry-points '("s3-manager" "s3-manager-mode"
+                        "s3-manager-switch-profile" "s3-manager-dired-do-copy"))
+        (keyless nil))
+    (mapatoms
+     (lambda (symbol)
+       (let ((name (symbol-name symbol)))
+         (when (and (string-prefix-p "s3-manager-" name)
+                    (not (string-prefix-p "s3-manager--" name))
+                    (commandp symbol)
+                    ;; `easy-menu-define' makes the menu itself a command.
+                    (not (eq symbol 's3-manager-mode-menu))
+                    (not (member name entry-points))
+                    (not (where-is-internal symbol s3-manager-mode-map)))
+           (push name keyless)))))
+    (should keyless)
+    (dolist (name keyless)
+      (should (string-match-p (regexp-quote (format "`%s'" name)) doc)))))
+
+(defun s3-manager-test--listing-with-row (key)
+  "Return a listing buffer holding one object row for KEY, not shown anywhere."
+  (let ((buffer (generate-new-buffer " *s3-eldoc*")))
+    (with-current-buffer buffer
+      (s3-manager-mode)
+      (setq s3-manager--profile "production"
+            s3-manager--bucket "media"
+            s3-manager--prefix "")
+      (setq tabulated-list-format s3-manager--object-list-format)
+      (tabulated-list-init-header)
+      (setq tabulated-list-entries
+            (mapcar #'s3-manager--entry-row
+                    (list (s3-manager-entry--create
+                           :type 'object :key key :display-name key :size 1
+                           :last-modified "2026-09-01T00:00:00+00:00"))))
+      (tabulated-list-print))
+    buffer))
+
+(ert-deftest s3-manager-test-eldoc-gives-the-full-uri-of-a-cut-off-row ()
+  "A row wider than its window is cut off, so eldoc gives its whole URI."
+  (let* ((key (concat (make-string 120 ?d) ".txt"))
+         (buffer (s3-manager-test--listing-with-row key)))
+    (unwind-protect
+        (save-window-excursion
+          (set-window-buffer (selected-window) buffer)
+          (with-current-buffer buffer
+            (should (memq #'s3-manager--eldoc-uri eldoc-documentation-functions))
+            (goto-char (point-min))
+            (forward-line 1)
+            (should (equal (s3-manager--eldoc-uri) (concat "s3://media/" key)))))
+      (kill-buffer buffer))))
+
+(ert-deftest s3-manager-test-eldoc-is-silent-where-nothing-is-cut-off ()
+  "Eldoc says nothing for a row that fits, for the title line, or unshown."
+  (let* ((short (s3-manager-test--listing-with-row "a.txt"))
+         (hidden (s3-manager-test--listing-with-row (make-string 120 ?d))))
+    (unwind-protect
+        (save-window-excursion
+          (set-window-buffer (selected-window) short)
+          (with-current-buffer short
+            (goto-char (point-min))
+            (should-not (s3-manager--eldoc-uri))
+            (forward-line 1)
+            (should-not (s3-manager--eldoc-uri)))
+          (with-current-buffer hidden
+            (goto-char (point-min))
+            (forward-line 1)
+            (should-not (s3-manager--eldoc-uri))))
+      (mapc #'kill-buffer (list short hidden)))))
 
 
 ;;;; A local destination cannot escape the directory it was given

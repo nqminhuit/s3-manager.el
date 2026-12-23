@@ -187,6 +187,16 @@ means the CLI resolves the endpoint itself, which is preferred."
 (defconst s3-manager--error-buffer "*S3 Manager Error*"
   "Name of the buffer accumulating AWS CLI failure reports.")
 
+(defvar-local s3-manager--newest-report nil
+  "Where the newest report starts in `s3-manager--error-buffer'.")
+
+(defun s3-manager--show-newest-report (buffer)
+  "Move every window showing BUFFER to its newest report, selecting none."
+  (when-let* ((start (buffer-local-value 's3-manager--newest-report buffer)))
+    (dolist (window (get-buffer-window-list buffer nil t))
+      (set-window-point window start)
+      (set-window-start window start))))
+
 (defun s3-manager--quote-argv (argv)
   "Render ARGV as a shell command line, quoting only what needs it.
 Unredacted, unlike `s3-manager--command-string', so a caller can tell
@@ -254,7 +264,9 @@ verbatim -- summarising someone else's error message is a guess."
     (let ((inhibit-read-only t))
       (unless (derived-mode-p 'special-mode) (special-mode))
       (goto-char (point-max))
-      (insert (format "\n=== %s  %s\n"
+      (insert "\n")
+      (setq s3-manager--newest-report (point))
+      (insert (format "=== %s  %s\n"
                       (format-time-string "%F %T") (or context "")))
       (insert (format "condition : %s\n" (nth 0 err)))
       (insert (format "command   : %s\n" (nth 1 err)))
@@ -263,6 +275,9 @@ verbatim -- summarising someone else's error message is a guess."
       (insert "stderr    :\n")
       (dolist (line (split-string (or (nth 3 err) "(none)") "\n"))
         (insert "  " line "\n")))
+    ;; A window opened from here on starts at the buffer's point.
+    (goto-char s3-manager--newest-report)
+    (s3-manager--show-newest-report (current-buffer))
     (current-buffer)))
 
 (defun s3-manager--local-error (context detail)
@@ -282,7 +297,8 @@ another window -- never stealing the selected one."
   (let ((buffer (s3-manager--record-error err context))
         (summary (s3-manager--summarize-error err)))
     (when s3-manager-display-errors
-      (display-buffer buffer))
+      (display-buffer buffer)
+      (s3-manager--show-newest-report buffer))
     (message "S3: %s -- see %s" summary s3-manager--error-buffer)
     summary))
 
@@ -301,7 +317,8 @@ atomic, so those are counted apart and the report buffer is named."
   "Display the accumulated AWS CLI failure reports."
   (interactive)
   (if-let* ((buffer (get-buffer s3-manager--error-buffer)))
-      (display-buffer buffer)
+      (progn (display-buffer buffer)
+             (s3-manager--show-newest-report buffer))
     (message "S3: no errors recorded this session")))
 
 ;;;; Buffer-local state

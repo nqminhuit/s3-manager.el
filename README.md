@@ -6,17 +6,18 @@ Browse and manage AWS S3 and S3-compatible object storage from Emacs, through
 the `aws` command line client.
 
 ```
- prud  s3://media/videos/2026/   4 entries
+ prud  4 entries   s3://media/videos/2026/
 
-       Size Modified             Name
+       Size Modified (UTC)       Name
           -        -              raw/
     1.8 GiB 2026-09-02 20:15:12    clip-02.mp4
     1.2 GiB 2026-09-02 09:03:47    clip-01.mp4
     1.2 KiB 2026-09-01 17:40:06    notes.md
 ```
 
-Newest first by default; click a column header, or press it again, to sort by
-something else.
+Newest first by default; click a column header, or press it again, to sort by something else. Sorting orders only the rows that are loaded: S3 returns names in order, so a truncated listing reads `first 1000 by name, + for more` in the header, and its newest object may not be among them until `+` has fetched the rest.
+
+The header line puts the path last and, when it does not fit, cuts it from the left (`…/2026/`). When a row is wider than the window, Eldoc shows its full `s3://` URI in the echo area, so names that differ only at the end can be told apart.
 
 Emacs never blocks — every CLI call is asynchronous, including
 multi-gigabyte transfers. Listings are paged with `/` as a delimiter, so
@@ -53,7 +54,7 @@ From GitHub:
 | `g g` / `5 g g` | first row of the listing / line 5 |
 | `C` | copy toward the other window — download, or a server-side copy into another listing |
 | `c` | copy to another S3 location, server-side |
-| `r` | rename, or move elsewhere in S3 |
+| `r` / `R` | rename, or move elsewhere in S3 |
 | `P` | upload a local file, or a directory recursively |
 | `m` | mark, for `C` / `c` / `r` and the downloads |
 | `d` / `x` | flag for deletion; delete everything flagged |
@@ -63,6 +64,8 @@ From GitHub:
 | `C-c C-k` | cancel the operations running from this buffer |
 | `n` / `p` / `q` | next line / previous line / bury |
 
+The `S3` menu in the menu bar holds the same commands, and the dry runs and profile commands besides.
+
 **`C` downloads.** With nothing in the other window it prompts for a path; with
 Dired there it uses that directory, honouring `dired-dwim-target`. A prefix
 comes down recursively.
@@ -70,13 +73,13 @@ comes down recursively.
 `C`, `c`, `r` and the downloads act on the marked objects, or on the entry at
 point when nothing is marked — see [Marks](#marks).
 
-Also `M-x`: `s3-manager-switch-profile`, `s3-manager-upload-dry-run`,
+Also `M-x`: `s3-manager-switch-profile`, `s3-manager-get`,
+`s3-manager-get-recursive`, `s3-manager-dired-upload`, `s3-manager-upload-dry-run`,
 `s3-manager-copy-dry-run`, `s3-manager-delete-recursive-dry-run`,
 `s3-manager-clear-cache`, `s3-manager-forget-profiles`,
 `s3-manager-list-profiles`.
 
-Nothing to configure for Evil; the keymap is registered as overriding, and keys
-it does not bind still reach Evil.
+Nothing to configure for Evil. The keys in the table above (except `n` and `p`), plus `S` to sort, take precedence over Evil's; every other key, `h`, `0`, `?`, `n` and `SPC` included, does what Evil says, so move with `j` and `k`. A key you add to `s3-manager-mode-map`, with `keymap-set` or `evil-define-key`, works too, even after the package has loaded.
 
 **One exception, if you have made `m` a prefix** — `mhh`, `mcc` and the like
 bound in `global-map`. A global prefix outranks even an overriding map, so `m`
@@ -88,7 +91,7 @@ waits for a second key instead of marking, silently. Measured; `doc/SPEC.md`
   (evil-define-key 'normal s3-manager-mode-map "m" #'s3-manager-mark))
 ```
 
-`m` is the only key this affects — the other eighteen were checked.
+`m` is the only key this affects in practice — the other keys checked were unaffected.
 
 ### Marks
 
@@ -96,9 +99,9 @@ waits for a second key instead of marking, silently. Measured; `doc/SPEC.md`
 stand in for each other:
 
 ```
- prud  s3://media/videos/2026/   4 entries  2 marked, 1 flagged
+ prud  4 entries  2 marked, 1 flagged   s3://media/videos/2026/
 
-       Size Modified             Name
+       Size Modified (UTC)       Name
           -        -              raw/
 *   1.8 GiB 2026-09-02 20:15:12    clip-02.mp4
 *   1.2 GiB 2026-09-02 09:03:47    clip-01.mp4

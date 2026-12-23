@@ -17,6 +17,8 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'easymenu)
+(require 'eldoc)
 (require 'subr-x)
 (require 'seq)
 (require 'tabulated-list)
@@ -81,32 +83,49 @@ off screen -- state nobody can see must not be state a command acts on."
                    (when (> flagged 0) (format "%d flagged" flagged))))
        ", "))))
 
+(defun s3-manager--header-path (width)
+  "Return the header line's path, cut from the left to fit WIDTH columns.
+The result is %-quoted."
+  (let ((path (if s3-manager--bucket
+                  (format "s3://%s/%s" s3-manager--bucket s3-manager--prefix)
+                "buckets")))
+    (when (> (string-width path) width)
+      (let* ((room (max 0 (1- width)))
+             (start (max 0 (- (length path) room))))
+        (while (> (string-width path start) room)
+          (setq start (1+ start)))
+        (setq path (concat "…" (substring path start)))))
+    ;; Quoted last, so the cut can never halve a "%%".
+    (s3-manager--quote-percent path)))
+
+(defun s3-manager--header-status ()
+  "Return the header line's request status or row counts, with any marks."
+  (pcase s3-manager--status
+    ('loading "loading…")
+    ('error (format "failed — see %s" s3-manager--error-buffer))
+    (_ (let ((n (length tabulated-list-entries)))
+         (concat
+          (cond
+           ((zerop n) "empty")
+           ;; S3 pages by name, so a sort only orders what has been loaded.
+           (s3-manager--next-token (format "first %d by name" n))
+           (s3-manager--bucket (s3-manager--count n "entry" "entries"))
+           (t (s3-manager--count n "bucket")))
+          (when s3-manager--next-token
+            (substitute-command-keys ", \\[s3-manager-load-more] for more"))
+          (when-let* ((marks (s3-manager--mark-summary)))
+            (concat "  " marks)))))))
+
 (defun s3-manager--update-header-line ()
   "Refresh the header line from this buffer's state."
-  (setq-local
-   header-line-format
-   (concat " " (s3-manager--quote-percent (or s3-manager--profile "default"))
-           (if s3-manager--bucket
-               (s3-manager--quote-percent
-                (format "  s3://%s/%s" s3-manager--bucket s3-manager--prefix))
-             "  buckets")
-           "   "
-           (pcase s3-manager--status
-             ('loading "loading…")
-             ('error (format "failed — see %s" s3-manager--error-buffer))
-             (_ (let ((n (length tabulated-list-entries)))
-                  (concat
-                   (if (zerop n)
-                       "empty"
-                     (if s3-manager--bucket
-                         (s3-manager--count n "entry" "entries")
-                       (s3-manager--count n "bucket")))
-                   ;; The listing was capped by `s3-manager-page-size'.
-                   (when s3-manager--next-token
-                     (substitute-command-keys
-                      "  \\[s3-manager-load-more] for more"))
-                   (when-let* ((marks (s3-manager--mark-summary)))
-                     (concat "  " marks)))))))))
+  (let ((lead (concat " " (or s3-manager--profile "default")
+                      "  " (s3-manager--header-status) "   ")))
+    (setq-local
+     header-line-format
+     (list (s3-manager--quote-percent lead)
+           ;; Only the path depends on the window; counting marks is too slow here.
+           `(:eval (s3-manager--header-path
+                    (- (window-width) ,(string-width lead))))))))
 
 (defun s3-manager--set-status (status)
   "Set this buffer's request STATUS and repaint the indicators."
@@ -139,6 +158,8 @@ off screen -- state nobody can see must not be state a command acts on."
   "M-+" #'s3-manager-create-directory
   "C" #'s3-manager-copy
   "c" #'s3-manager-copy-to
+  ;; Dired's key too; defined first so hints and the menu name `r'.
+  "R" #'s3-manager-rename
   "r" #'s3-manager-rename
   "m" #'s3-manager-mark
   "d" #'s3-manager-mark-delete
@@ -150,23 +171,93 @@ off screen -- state nobody can see must not be state a command acts on."
   "!" #'s3-manager-show-errors
   "C-c C-k" #'s3-manager-cancel)
 
-;; Evil's state maps outrank a major-mode map and its normal state binds nearly
-;; every key above, so without this the keymap is dead under Evil.  nil covers
-;; every state; unbound keys still reach Evil.
-;;
-;; What it does NOT buy: precedence over an auxiliary map attached to another
-;; keymap.  A user's own `m' prefix in `global-map' outranks `m' here and makes
-;; `s3-manager-mark' unreachable -- measured, spec §18.9, and the fix is the
-;; user's own binding as §11.9 has it.
-(declare-function evil-make-overriding-map "evil-core"
-                  (keymap &optional state copy))
-(with-eval-after-load 'evil
-  (evil-make-overriding-map s3-manager-mode-map nil))
+;; Evil's state maps outrank a major-mode map, so Evil is given an overriding
+;; map holding only this package's own keys: inherited ones such as `h' stay Evil's.
+;; It does not outrank a user's global prefix on one of those keys (spec §18.9).
+(defvar s3-manager--evil-map (make-sparse-keymap)
+  "The overriding keymap Evil sees, rebuilt from `s3-manager-mode-map'.")
+
+(defun s3-manager--sync-evil-map (&optional _)
+  "Rebuild `s3-manager--evil-map' in place and return it."
+  (when (featurep 'evil-core)
+    (let ((own (copy-keymap s3-manager-mode-map)))
+      (set-keymap-parent own nil)
+      ;; Inherited, but Evil's own `q' and `S' are useless in a read-only buffer.
+      (dolist (key '("q" "S"))
+        (keymap-set own key (keymap-lookup s3-manager-mode-map key nil t)))
+      (setq own (assq-delete-all 'menu-bar own))
+      (define-key own [override-state] 'all)
+      (setcdr s3-manager--evil-map (cdr own))))
+  s3-manager--evil-map)
+
+;; A filter rather than the map itself, which `describe-mode' would list twice.
+(define-key s3-manager-mode-map [override-state]
+            `(menu-item "" nil :filter s3-manager--sync-evil-map))
+
+(easy-menu-define s3-manager-mode-menu s3-manager-mode-map
+  "Menu for `s3-manager-mode'."
+  '("S3"
+    ["Open" s3-manager-open]
+    ["Up" s3-manager-up]
+    ["First Row" s3-manager-beginning-of-listing]
+    ["Sort by Column" tabulated-list-sort]
+    ["Quit Window" quit-window]
+    "---"
+    ["Mark" s3-manager-mark]
+    ["Flag for Deletion" s3-manager-mark-delete]
+    ["Unmark" s3-manager-unmark]
+    ["Unmark All" s3-manager-unmark-all]
+    "---"
+    ["Download" s3-manager-get]
+    ["Download Recursively" s3-manager-get-recursive]
+    ["Upload…" s3-manager-upload]
+    "---"
+    ["Copy to Other Window" s3-manager-copy]
+    ["Copy to S3 Location…" s3-manager-copy-to]
+    ["Rename or Move…" s3-manager-rename]
+    "---"
+    ["Delete Flagged" s3-manager-execute]
+    ["Delete at Point" s3-manager-delete]
+    ("Dry Runs"
+     ["Upload…" s3-manager-upload-dry-run]
+     ["Copy or Move…" s3-manager-copy-dry-run]
+     ["Recursive Delete" s3-manager-delete-recursive-dry-run])
+    "---"
+    ["Create Folder…" s3-manager-create-directory]
+    ["Refresh" s3-manager-refresh]
+    ["Load More" s3-manager-load-more]
+    ["Show Errors" s3-manager-show-errors]
+    ["Cancel Operations" s3-manager-cancel :active s3-manager--operations]
+    ["Clear Cache" s3-manager-clear-cache]
+    ("Profiles"
+     ["Switch Profile…" s3-manager-switch-profile]
+     ["List Profiles" s3-manager-list-profiles]
+     ["Forget Cached Profiles" s3-manager-forget-profiles])))
+
+(defun s3-manager--eldoc-uri (&rest _)
+  "Return the URI of the row at point when the row is wider than the window."
+  (when-let* ((id (tabulated-list-get-id))
+              (window (get-buffer-window))
+              ((> (save-excursion (end-of-line) (current-column))
+                  (window-width window))))
+    (if (s3-manager-entry-p id)
+        (s3-manager--s3-uri (s3-manager-entry-key id))
+      (s3-manager--uri id ""))))
+
+;; Eldoc only speaks after a command it knows; marks are left out, they have messages.
+(eldoc-add-command 's3-manager-beginning-of-listing)
 
 (define-derived-mode s3-manager-mode tabulated-list-mode "S3"
   "Major mode for browsing S3 buckets and objects.
 
-\\{s3-manager-mode-map}"
+\\{s3-manager-mode-map}
+These commands have no key; run them with \\[execute-extended-command]:
+`s3-manager-upload-dry-run', `s3-manager-copy-dry-run',
+`s3-manager-delete-recursive-dry-run', `s3-manager-get',
+`s3-manager-get-recursive', `s3-manager-dired-upload',
+`s3-manager-list-profiles', `s3-manager-forget-profiles' and
+`s3-manager-clear-cache'.  `s3-manager-view' is what
+\\[s3-manager-open] does on an object."
   ;; `tabulated-list-format' is deliberately NOT set here: one mode serves both
   ;; the bucket list and the object browser, and each setup function installs
   ;; its own layout.  The variable is buffer-local, so they cannot interfere.
@@ -183,7 +274,8 @@ off screen -- state nobody can see must not be state a command acts on."
   ;; Killing the buffer mid-request would otherwise orphan an `aws' process
   ;; that :noquery t stops Emacs even asking about at exit.
   (add-hook 'kill-buffer-hook #'s3-manager--cancel nil t)
-  (add-hook 'kill-buffer-query-functions #'s3-manager--confirm-kill nil t))
+  (add-hook 'kill-buffer-query-functions #'s3-manager--confirm-kill nil t)
+  (add-hook 'eldoc-documentation-functions #'s3-manager--eldoc-uri nil t))
 
 
 ;;;; Killing
@@ -628,7 +720,8 @@ COUNT is the numeric prefix argument; nil or below 1 means one page."
     (user-error "%s" (if (eq s3-manager--status 'error)
                          (substitute-command-keys
                           "Listing failed; \\[s3-manager-refresh] retries")
-                       "Listing is already complete")))
+                       (substitute-command-keys
+                        "Listing is already complete; \\[s3-manager-create-directory] creates a folder"))))
   ;; Left over from a failed reload; `+' keeps point where it is.
   (setq s3-manager--restore-target nil
         s3-manager--restore-key nil)
@@ -662,7 +755,7 @@ TARGET, when given, is the bucket name to put point on once it lands."
 
 (defconst s3-manager--object-list-format
   [("Size" 10 s3-manager--sort-by-size :right-align t)
-   ("Modified" 20 s3-manager--sort-by-time)
+   ("Modified (UTC)" 20 s3-manager--sort-by-time)
    ("Name" 44 s3-manager--sort-by-name)]
   "Column layout for the object browser.
 Name last because `tabulated-list' does not truncate: a name wider than
@@ -812,7 +905,7 @@ TARGET, when given, is the entry to put point on once the listing lands."
       (setq tabulated-list-format s3-manager--object-list-format)
       ;; Newest first.
       (unless tabulated-list-sort-key
-        (setq tabulated-list-sort-key '("Modified" . t)))
+        (setq tabulated-list-sort-key '("Modified (UTC)" . t)))
       (tabulated-list-init-header)
       (s3-manager--reload target))
     buffer))
